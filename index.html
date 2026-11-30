@@ -9,11 +9,17 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="cabinet.css">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
 
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
     <symbol id="i-sport" viewBox="0 0 24 24"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.7V17c0 .6-.5 1-1.2 1.2C7.8 18.6 7 20.2 7 22M14 14.7V17c0 .6.5 1 1.2 1.2 1 .4 1.8 2 1.8 3.8M18 2H6v7a6 6 0 0 0 12 0V2z"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2zM22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></symbol>
@@ -33,6 +39,13 @@
     <symbol id="i-instagram" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5"/><path d="M16 11.4a4 4 0 1 1-7.4 2.2 4 4 0 0 1 7.4-2.2zM17.5 6.5h.01"/></symbol>
     <symbol id="i-facebook" viewBox="0 0 24 24"><path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"/></symbol>
     <symbol id="i-youtube" viewBox="0 0 24 24"><path d="M22.5 6.4a2.8 2.8 0 0 0-2-2C18.8 4 12 4 12 4s-6.8 0-8.5.4a2.8 2.8 0 0 0-2 2C1 8.1 1 12 1 12s0 3.9.5 5.6a2.8 2.8 0 0 0 2 2C5.2 20 12 20 12 20s6.8 0 8.5-.4a2.8 2.8 0 0 0 2-2c.5-1.7.5-5.6.5-5.6s0-3.9-.5-5.6z"/><path d="m9.8 15 5.7-3-5.7-3z"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></symbol>
+    <symbol id="i-card" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10.5 9-7.5 9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
   </defs>
 </svg>
 
@@ -44,14 +57,16 @@
         <select id="city" aria-label="Město"></select>
       </label>
       <a href="#" class="brand">SmartSchool<small>rozvíjející škola</small></a>
+    <div class="auth-wrap">
+      <div class="dev-role" id="dev-role" hidden></div>
       <div class="auth" id="auth">
-        <a href="#" class="login">Přihlásit se</a>
-        <a href="#" class="reg">Registrace</a>
+        <button type="button" class="login" id="btn-login">Přihlásit se</button>
       </div>
     </div>
-    <nav class="menu" aria-label="Hlavní navigace">
+    </div>
+    <nav class="menu" id="main-menu" aria-label="Hlavní navigace">
+      <a href="#/" data-home class="menu-home">Hlavní stránka</a>
       <a href="#directions">Obory</a>
-      <a href="#schedule">Rozvrh</a>
       <a href="#contacts">Kontakty</a>
     </nav>
   </div>
@@ -64,7 +79,7 @@
       <p>Sport, matematika, jazyky, hudba a programování. Vyberte si lekce a přihlaste se online.</p>
       <div class="actions">
         <a href="#directions" class="btn fill">Prohlédnout lekce</a>
-        <a href="#schedule" class="btn line">Rozvrh</a>
+        <a href="#contacts" class="btn line">Kontakty</a>
       </div>
       <ul class="stats" aria-label="SmartSchool v číslech">
         <li><strong>1 200+</strong><span>žáků</span></li>
@@ -108,14 +123,6 @@
       <div class="grid" id="dir-grid" aria-busy="true"></div>
     </div>
   </section>
-
-  <section class="schedule" id="schedule">
-    <div class="wrap">
-      <h2 class="t">Rozvrh</h2>
-      <p class="sub">Lekce probíhají od pondělí do soboty, nejčastěji odpoledne od 15:00.</p>
-      <p class="note">Aktuální rozvrh se zobrazí po výběru oboru a skupiny.</p>
-    </div>
-  </section>
 </div>
 
 <main class="page" id="page" hidden>
@@ -134,21 +141,32 @@
         <div class="filter">
           <span class="filter-label" id="lbl-format">Formát</span>
           <div class="seg" role="group" aria-labelledby="lbl-format" data-filter="format">
-            <button type="button" data-value="all" aria-pressed="true">Všechny formáty</button>
-            <button type="button" data-value="solo" aria-pressed="false">Individuálně (1-na-1)</button>
-            <button type="button" data-value="group" aria-pressed="false">Skupinové</button>
+            <button type="button" data-value="all" aria-pressed="true">Vše</button>
+            <button type="button" data-value="solo" aria-pressed="false">1-na-1</button>
+            <button type="button" data-value="group" aria-pressed="false">Skupina</button>
           </div>
         </div>
 
         <div class="filter">
           <span class="filter-label" id="lbl-age">Věk dítěte</span>
           <div class="seg" role="group" aria-labelledby="lbl-age" data-filter="age">
-            <button type="button" data-value="all" aria-pressed="true">Všechny</button>
+            <button type="button" id="age-auto" data-value="auto" aria-pressed="false" hidden>Podle profilu</button>
+            <button type="button" data-value="all" aria-pressed="true">Vše</button>
             <button type="button" data-value="4-7" aria-pressed="false">4–7 let</button>
             <button type="button" data-value="8-12" aria-pressed="false">8–12 let</button>
             <button type="button" data-value="13+" aria-pressed="false">13+ let</button>
           </div>
         </div>
+
+        <label class="filter" id="f-grade" hidden>
+          <span class="filter-label">Školní třída</span>
+          <select id="grade" aria-label="Školní třída">
+            <option value="all">Všechny třídy</option>
+            <option value="1">1.–5. třída</option>
+            <option value="2">6.–9. třída</option>
+            <option value="3">Střední škola</option>
+          </select>
+        </label>
 
         <label class="check"><input type="checkbox" id="only-free"><span>Jen volná místa</span></label>
       </div>
@@ -159,6 +177,66 @@
     <div class="empty" id="p-empty" hidden>
       <p id="p-empty-text">Nic nenalezeno. Zkuste jiné slovo nebo upravte filtry.</p>
       <button type="button" class="link-btn" id="p-reset">Zrušit filtry</button>
+    </div>
+  </div>
+</main>
+
+<div class="modal" id="app-dialog" hidden>
+  <div class="modal-box dlg" id="app-dialog-box" role="dialog" aria-modal="true" aria-labelledby="dlg-title"></div>
+</div>
+
+<div class="modal" id="modal-course" hidden>
+  <div class="modal-box course-modal" id="course-box" role="dialog" aria-modal="true" aria-labelledby="course-title"></div>
+</div>
+
+<div class="modal" id="modal-login" hidden>
+  <div class="modal-box auth-modal" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <button type="button" class="modal-x" data-close aria-label="Zavřít">×</button>
+    <div id="auth-box"></div>
+  </div>
+</div>
+
+<main class="account" id="account" hidden>
+  <div class="cab">
+    <div class="cab-scrim" id="cab-scrim" hidden></div>
+
+    <aside class="cab-side" id="cab-side" aria-label="Menu kabinetu">
+      <div class="cab-profile">
+        <span class="cab-avatar" id="cab-avatar" aria-hidden="true"></span>
+        <div class="cab-who">
+          <strong id="cab-name"></strong>
+          <span id="acc-role"></span>
+        </div>
+      </div>
+
+      <nav class="cab-nav" id="cab-nav" aria-label="Sekce kabinetu"></nav>
+
+      <div class="cab-foot">
+        <a href="#" class="cab-item" id="cab-home" data-home>
+          <svg class="ico" aria-hidden="true"><use href="#i-home"/></svg><span>Na hlavní stránku</span>
+        </a>
+        <button type="button" class="cab-item" id="btn-logout" data-logout>
+          <svg class="ico" aria-hidden="true"><use href="#i-logout"/></svg><span>Odhlásit se</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="cab-main">
+      <header class="cab-bar">
+        <button type="button" class="cab-burger" id="cab-burger" aria-controls="cab-side" aria-expanded="false" aria-label="Otevřít menu">
+          <svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg>
+        </button>
+        <h1 id="acc-title">Můj účet</h1>
+        <div class="cab-bell-wrap" id="bell-wrap" hidden>
+          <button type="button" class="cab-bell" id="bell" aria-haspopup="true" aria-expanded="false" aria-label="Oznámení">
+            <svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>
+            <span class="bell-dot" id="bell-dot" hidden></span>
+          </button>
+          <div class="notif-panel" id="notif-panel" role="region" aria-label="Oznámení" hidden></div>
+        </div>
+      </header>
+      <p class="form-msg" id="acc-msg" role="alert"></p>
+      <section id="tab-body" aria-live="polite"></section>
     </div>
   </div>
 </main>
@@ -181,7 +259,10 @@
           <li><a href="#/sport">Sport</a></li>
           <li><a href="#/subjects">Školní předměty</a></li>
           <li><a href="#/languages">Cizí jazyky</a></li>
+          <li><a href="#/music">Hudba</a></li>
+          <li><a href="#/creative">Tvořivost</a></li>
           <li><a href="#/coding">Programování</a></li>
+          <li><a href="#/other">Další obory</a></li>
         </ul>
       </div>
       <div class="foot-col">
@@ -203,6 +284,7 @@
   </div>
 </footer>
 
-<script src="script.js"></script>
+<script src="site.js"></script>
+<script src="cabinet.js"></script>
 </body>
 </html>
