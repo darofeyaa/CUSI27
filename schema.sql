@@ -13,7 +13,7 @@ CREATE TABLE cities (
   slug TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL
 );
-INSERT INTO cities (slug, name) VALUES ('praha','Praha'),('brno','Brno'),('ostrava','Ostrava'),('plzen','Plzeň'),('olomouc','Olomouc');
+INSERT INTO cities (slug, name) VALUES ('praha','Praha'),('brno','Brno'),('ostrava','Ostrava'),('plzen','Plzeň'),('olomouc','Olomouc'),('ceske-budejovice','České Budějovice');
 
 CREATE TABLE users (
   id                SERIAL PRIMARY KEY,
@@ -116,6 +116,7 @@ CREATE TABLE schedule (
   room       TEXT,
   online_url TEXT,
   changed_by INT REFERENCES users(id),
+  is_extra   BOOLEAN NOT NULL DEFAULT FALSE,          -- NOVÉ: mimořádná lekce přidaná učitelem
   CHECK (ends_at > starts_at)
 );
 CREATE INDEX ON schedule (starts_at);

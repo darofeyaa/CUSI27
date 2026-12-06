@@ -59,6 +59,17 @@ const seatsBadge = (seats) => seats <= 0 ? '<span class="badge full">Obsazeno</s
   : seats <= 3 ? '<span class="badge few">Poslední místa</span>' : '<span class="badge free">Volná místa</span>';
 const skeletons = (n) => `<div class="skeleton-wrap">${'<div class="skeleton"></div>'.repeat(n)}</div>`;
 
+/* Katalog kurzů žáka: filtrování a řazení běží nad již načtenými daty v paměti, vykresluje se jen jedna „stránka“ karet */
+const CAT_PAGE = 24;
+const COLL = new Intl.Collator('cs');
+const CAT_SORTS = {
+  rel: ['Doporučené', (a, b) => Number(b.g.joined) - Number(a.g.joined) || Number(b.g.eligible) - Number(a.g.eligible)],
+  name: ['Název A–Z', (a, b) => COLL.compare(a.g.title, b.g.title)],
+  price_asc: ['Cena: od nejnižší', (a, b) => a.g.price - b.g.price],
+  price_desc: ['Cena: od nejvyšší', (a, b) => b.g.price - a.g.price],
+  soon: ['Nejbližší lekce', (a, b) => String(a.g.next_start || '~').localeCompare(String(b.g.next_start || '~'))]
+};
+
 const icon = (name) => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
 const RULE_48H = 'Změna rozvrhu méně než 48h předem není možná';
@@ -173,7 +184,9 @@ const API = {
   adminGroups: () => http('/api/admin/groups'),
   addGroup: (body) => http('/api/admin/groups', { method: 'POST', body }),
   saveGroup: (id, body) => http(`/api/admin/groups/${id}`, { method: 'PATCH', body }),
-  addLesson: (body) => http('/api/admin/schedule', { method: 'POST', body })
+  addLesson: (body) => http('/api/admin/schedule', { method: 'POST', body }),
+  addExtraLesson: (body) => http('/api/teacher/schedule', { method: 'POST', body }),
+  delUser: (id) => http(`/api/admin/users/${id}`, { method: 'DELETE' })
 };
 
 const MENU = {
@@ -326,8 +339,8 @@ class Account {
   /* žák/rodič, který ještě neuložil anketu: kabinet je zamčený */
   get locked() { return !!this.user && this.user.role === 'student' && !this.user.profile_completed; }
 
-  ok(t) { if (this.msg) { this.msg.className = 'form-msg ok'; this.msg.textContent = t; } }
-  err(t) { if (this.msg) { this.msg.className = 'form-msg'; this.msg.textContent = t; } }
+  ok(t) { if (this.msg) { this.msg.className = 'form-msg ok'; this.msg.textContent = t; this.msg.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } }
+  err(t) { if (this.msg) { this.msg.className = 'form-msg'; this.msg.textContent = t; this.msg.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } }
 
   bind(id, fn) {
     $(id)?.addEventListener('submit', async (e) => {
@@ -363,7 +376,7 @@ class Account {
     document.querySelectorAll('[data-home]').forEach((a) => a.addEventListener('click', () => this.menu(false)));
     $('city')?.addEventListener('change', () => {
       lsSet('ss_city', $('city').value);
-      if (this.tab === 'courses' && this.user) this.open('courses');
+      if (this.tab === 'courses' && this.user && this.cc) this.renderCourses().catch((er) => this.err(er.message));
     });
     try { this.cities = await API.cities(); } catch { this.cities = []; }
     this.fillCitySelect();
@@ -429,6 +442,13 @@ class Account {
   }
 
   route() {
+    // přihlášený: kořen webu = kabinet; hlavní stránka jen přes ikonu Domů (#/home)
+    if (this.user && /^#?\/?$/.test(location.hash)) history.replaceState(null, '', '#/ucet');
+    // uvnitř kabinetu se veřejné menu (Hlavní stránka / Obory / Rozvrh / Kontakty) nezobrazuje; domů vede ikona Domů
+    const inCab = !!this.user && location.hash.startsWith('#/ucet');
+    document.body.classList.toggle('in-cabinet', inCab);          // CSS: body.in-cabinet .top .menu { display: none !important }
+    const pubMenu = $('main-menu');
+    if (pubMenu) pubMenu.hidden = inCab;
     const m = location.hash.match(/^#\/ucet(?:\/(\w+))?$/);
     if (!m) {
       if (this.view) this.view.hidden = true;
@@ -633,7 +653,7 @@ class Account {
 
     const img = user.avatar_url ? `<img src="${esc(user.avatar_url)}" alt="" referrerpolicy="no-referrer">` : '';
     if (auth) auth.innerHTML = `
-      <a href="#/" class="icon-btn" data-home aria-label="Na hlavní stránku" title="Na hlavní stránku">${icon('home')}</a>
+      <a href="#/home" class="icon-btn" data-home aria-label="Na hlavní stránku" title="Na hlavní stránku">${icon('home')}</a>
       <a href="#/ucet" class="user-chip" title="${esc(ROLE_NAMES[user.role] || '')}">${img}<span class="chip-txt"><span>${esc(user.full_name || user.email || user.phone)}</span><small>${esc(ROLE_NAMES[user.role] || '')}</small></span></a>
       <button type="button" class="icon-btn" data-logout aria-label="Odhlásit se" title="Odhlásit se">${icon('logout')}</button>`;
     this.renderMainMenu(user);
@@ -662,6 +682,8 @@ class Account {
         </div>`).join('');
     }
     if (this.locked) this.notifier.stop(); else this.notifier.start();
+    if (user.role === 'student' && user.profile_completed)
+      API.myCourses().then((r) => { this.myGroupIds = new Set(r.map((c) => c.id)); }).catch(() => {});
   }
 
   async open(tab) {
@@ -744,7 +766,7 @@ class Account {
   renderMainMenu(user) {
     const nav = $('main-menu');
     if (!nav) return;
-    const items = [['#/', 'Hlavní stránka', true], ['#directions', 'Obory'], ...(user ? [['#/ucet/schedule', 'Rozvrh']] : []), ['#contacts', 'Kontakty']];
+    const items = [['#/home', 'Hlavní stránka', true], ['#directions', 'Obory'], ...(user ? [['#/ucet/schedule', 'Rozvrh']] : []), ['#contacts', 'Kontakty']];
     nav.innerHTML = items.map(([href, label, home]) => `<a href="${href}"${home ? ' data-home class="menu-home"' : ''}>${label}</a>`).join('');
     nav.querySelectorAll('[data-home]').forEach((a) => a.addEventListener('click', () => this.menu(false)));
   }
@@ -754,26 +776,29 @@ class Account {
     const { role } = this.user;
     if (!this.cal) this.cal = { view: 'month', anchor: new Date() };
     let head = '';
-    if (role === 'teacher') head = `<p class="hint">Klikněte na lekci pro detail nebo přesun. ${RULE_48H}. Pozdější změny provádí administrátor.</p>`;
-    if (role === 'admin') {
-      const groups = await API.adminGroups();
-      head = `<details class="panel cal-add"><summary>Přidat lekci do rozvrhu</summary>
+    if (role === 'teacher' || role === 'admin') {
+      const groups = role === 'admin' ? await API.adminGroups() : await API.teacherGroups();
+      const intro = role === 'teacher'
+        ? `<p class="hint">Klikněte na lekci pro detail nebo přesun. ${RULE_48H}. Pozdější změny provádí administrátor. Mimořádné lekce mimo pravidelný rozvrh přidáte níže.</p>` : '';
+      head = intro + (groups.length ? `<details class="panel cal-add"><summary>${role === 'teacher' ? 'Přidat mimořádnou / nestandardní lekci' : 'Přidat lekci do rozvrhu'}</summary>
         <form id="lesson-form"><div class="form-row">
         <label>Skupina<select name="group_id" required>${options(groups, 'id', 'title')}</select></label>
         <label>Začátek<input type="datetime-local" name="starts_at" required></label>
         <label>Konec<input type="datetime-local" name="ends_at" required></label>
         <label>Učebna<input name="room" maxlength="20"></label>
         <label>Online odkaz<input name="online_url" type="url" placeholder="https://…"></label>
-        <button class="btn fill" type="submit">Přidat lekci</button></div></form></details>`;
+        <button class="btn fill" type="submit">Přidat lekci</button></div></form></details>`
+        : '<p class="hint">Nemáte přiřazenou žádnou skupinu, lekce zatím nelze přidávat.</p>');
     }
     this.body.innerHTML = `${head}<div class="cal" id="cal"></div>`;
-    this.bind('lesson-form', async (f) => {
-      await API.addLesson({
-        group_id: Number(f.group_id), starts_at: new Date(f.starts_at).toISOString(), ends_at: new Date(f.ends_at).toISOString(),
-        room: f.room.trim(), online_url: f.online_url.trim()
-      });
+    this.bind('lesson-form', async (f, form) => {
+      if (!f.starts_at || !f.ends_at) throw new Error('Vyplňte začátek a konec lekce.');
+      const body = { group_id: Number(f.group_id), starts_at: new Date(f.starts_at).toISOString(), ends_at: new Date(f.ends_at).toISOString(),
+        room: f.room.trim(), online_url: f.online_url.trim() };
+      const r = await (role === 'teacher' ? API.addExtraLesson : API.addLesson)(body);
+      form.reset();
       await this.drawCalendar();
-      this.ok('Lekce byla přidána.');
+      this.ok(role === 'teacher' ? `Mimořádná lekce byla přidána${r.notified ? `, upozorněno žáků: ${r.notified}` : ''}.` : 'Lekce byla přidána.');
     });
     this.body.onclick = async (e) => {
       const c = this.cal;
@@ -890,7 +915,7 @@ class Account {
         <dt>Termín</dt><dd>${esc(slotText(ev.starts_at, ev.ends_at))}</dd>
         <dt>Místo</dt><dd>${place}</dd>
         <dt>Lektor</dt><dd>${esc(ev.teacher_name || 'bude upřesněn')}</dd>
-        <dt>Formát</dt><dd>${ev.format === 'online' ? 'Online' : 'Prezenčně'} · ${ev.kind === 'solo' ? '1-na-1' : 'Skupina'}</dd></dl>${edit}`,
+        <dt>Formát</dt><dd>${ev.format === 'online' ? 'Online' : 'Prezenčně'} · ${ev.kind === 'solo' ? '1-na-1' : 'Skupina'}</dd>${ev.is_extra ? '<dt>Typ</dt><dd>Mimořádná lekce</dd>' : ''}</dl>${edit}`,
       actions: [...(canEdit && !locked ? [{ id: 'save', label: 'Přesunout lekci', cls: 'btn fill primary' }] : []), { id: 'close', label: 'Zavřít' }]
     });
     if (r !== 'save') return;
@@ -1013,7 +1038,7 @@ class Account {
     const list = await API.conversations();
     // „Napsat učiteli“ z karty kurzu otevře rovnou konverzaci daného kurzu
     const target = this.chatTarget; this.chatTarget = null;
-    const idx = Math.max(0, target ? list.findIndex((c) => c.group_id === target.g && c.student_id === target.s) : 0);
+    const idx = Math.max(0, target ? list.findIndex((c) => (c.group_ids || [c.group_id]).includes(target.g) && c.student_id === target.s) : 0);
     let bcast = '';
     if (role === 'teacher') {
       this.groups = await API.teacherGroups();
@@ -1028,7 +1053,7 @@ class Account {
         ${list.map((c, i) => `<button type="button" data-g="${c.group_id}" data-s="${c.student_id}" aria-current="${i === idx}"><span class="chat-lbl">${esc(c.label)}</span>${c.unread && i !== idx ? `<span class="msg-badge" title="Nové zprávy">${icon('chat')}${c.unread}</span>` : ''}</button>`).join('')}</div>
       <div class="chat-pane"><div class="chat-head" id="chat-head">${esc(list[idx].label)}</div><div class="chat-log" id="chat-log"></div>
         <form class="chat-form" id="chat-form"><input name="body" placeholder="Napište zprávu…" autocomplete="off" maxlength="2000" required><button class="btn-sm" type="submit">Odeslat</button></form></div></div>`
-      : '<p class="empty">Zatím nemáte žádné konverzace.</p>');
+      : `<p class="empty">${role === 'student' ? 'Zatím nemáte žádného lektora. Napsat můžete lektorům kurzů, které studujete nebo jste již dokončili.' : 'Zatím nemáte žádné konverzace.'}</p>`);
     this.bind('bcast-form', async (f, form) => {
       const r = await API.broadcast({ group_id: Number(f.group_id), body: f.body });
       form.body.value = '';
@@ -1087,34 +1112,73 @@ class Account {
   }
 
   /* ---------- Moje kurzy: podzáložky (probíhající / dokončené / katalog všech kurzů) ---------- */
+  /* Načte „Moje kurzy“ ze serveru (jen při vstupu do sekce a po změně: přihlášení / odhlášení z kurzu).
+     Přepínání záložek, hledání, filtr a řazení pak běží nad daty v paměti bez dotazů a bez překreslení celé stránky. */
   async show_courses() {
     if (!this.coursesTab) this.coursesTab = 'current';
-    const tab = this.coursesTab;
+    if (!this.cat) this.cat = { q: '', onlyFit: false, sort: 'rel', limit: CAT_PAGE };
     const mine = await API.myCourses();
-    const current = mine.filter((c) => !c.is_completed)
-      .sort((a, b) => String(a.nearest_lesson?.starts_at || '~').localeCompare(String(b.nearest_lesson?.starts_at || '~')));
-    const done = mine.filter((c) => c.is_completed)
-      .sort((a, b) => String(b.last_lesson_at || '').localeCompare(String(a.last_lesson_at || '')));
+    this.myGroupIds = new Set(mine.map((c) => c.id));
+    this.cc = {
+      current: mine.filter((c) => !c.is_completed)
+        .sort((a, b) => String(a.nearest_lesson?.starts_at || '~').localeCompare(String(b.nearest_lesson?.starts_at || '~'))),
+      done: mine.filter((c) => c.is_completed)
+        .sort((a, b) => String(b.last_lesson_at || '').localeCompare(String(a.last_lesson_at || ''))),
+      catalog: new Map(), pending: new Map()
+    };
+    this.bindCourses();
+    await this.renderCourses();
+    if (this.coursesTab !== 'catalog') this.loadCatalog().catch(() => {});   // katalog se dočte na pozadí, přepnutí je pak okamžité
+  }
 
-    let content;
-    if (tab === 'done') content = this.coursesDoneHtml(done);
-    else if (tab === 'catalog') {
-      const groups = await API.groups('every', this.cityId());
-      content = this.coursesCatalogHtml(groups);
-    } else content = this.coursesCurrentHtml(current);
+  /* Katalog všech kurzů: jeden dotaz na město, výsledek (vč. předpočítaného hledaného textu) zůstává v paměti */
+  loadCatalog() {
+    const cc = this.cc, city = this.cityId(), key = String(city || 0);
+    if (cc.catalog.has(key)) return Promise.resolve(cc.catalog.get(key));
+    if (!cc.pending.has(key)) {
+      cc.pending.set(key, API.groups('every', city).then((rows) => {
+        const items = rows.map((g) => ({ g, search: norm(`${g.title} ${g.subject}`), html: null }));
+        cc.catalog.set(key, items);
+        cc.pending.delete(key);
+        return items;
+      }, (er) => { cc.pending.delete(key); throw er; }));
+    }
+    return cc.pending.get(key);
+  }
 
-    const SUBTABS = [['current', 'Moje probíhající', current.length], ['done', 'Dokončené kurzy', done.length], ['catalog', 'Katalog všech kurzů', null]];
-    this.body.innerHTML = `
+  async renderCourses() {
+    const cc = this.cc;
+    if (!cc || this.tab !== 'courses') return;
+    const tab = this.coursesTab;
+    const tok = this.cTok = (this.cTok || 0) + 1;
+    const SUBTABS = [['current', 'Moje probíhající', cc.current.length], ['done', 'Dokončené kurzy', cc.done.length], ['catalog', 'Katalog všech kurzů', null]];
+    const bar = `
       <div class="catalog-bar">
         <div class="seg" role="group" aria-label="Moje kurzy">
           ${SUBTABS.map(([v, t, n]) => `<button type="button" data-ctab="${v}" aria-pressed="${tab === v}">${t}${n === null ? '' : ` <span class="cnt">${n}</span>`}</button>`).join('')}
         </div>
-      </div>
-      ${content}`;
+      </div>`;
+    let content;
+    if (tab === 'done') content = this.coursesDoneHtml(cc.done);
+    else if (tab === 'current') content = this.coursesCurrentHtml(cc.current);
+    else {
+      if (!cc.catalog.has(String(this.cityId() || 0))) {
+        this.body.innerHTML = bar + skeletons(2);
+        await this.loadCatalog();
+        if (tok !== this.cTok || this.tab !== 'courses' || this.cc !== cc) return;     // mezitím se přepnulo jinam
+      }
+      content = this.coursesCatalogHtml();
+    }
+    this.body.innerHTML = bar + content;
+    if (tab === 'catalog') this.drawCatalog();
+  }
 
+  bindCourses() {
+    const fail = (er) => this.err(er.message);
     this.body.onclick = async (e) => {
       const t = e.target.closest('[data-ctab]');
-      if (t) { this.coursesTab = t.dataset.ctab; return this.show_courses().catch((er) => this.err(er.message)); }
+      if (t) { this.coursesTab = t.dataset.ctab; return this.renderCourses().catch(fail); }
+      if (e.target.closest('[data-more]')) { this.cat.limit += CAT_PAGE; return this.drawCatalog(); }
       const go = e.target.closest('[data-go]');
       if (go) return this.go(go.dataset.go);
       const write = e.target.closest('[data-write]');
@@ -1130,40 +1194,54 @@ class Account {
         if (r !== 'yes') return;
         try {
           await API.leave(leave.dataset.leave);
-          await this.show_courses();
+          await this.show_courses();                       // data se změnila: čerstvé načtení
           this.ok(`Byli jste odhlášeni z kurzu „${leave.dataset.title}“.`);
           this.notifier?.refresh();
         } catch (er) { this.err(er.message); }
         return;
       }
+      const det = e.target.closest('[data-detail]');
+      if (det) return window.site?.openCourse(det.dataset.detail);
       const b = e.target.closest('[data-join]');
-      if (!b) return;
+      if (!b) {
+        // klik kamkoli do karty (mimo odkazy a tlačítka) otevře detail kurzu
+        const card = e.target.closest('.course-card[data-slug]');
+        if (card && card.dataset.slug && !e.target.closest('a, button, input, select')) window.site?.openCourse(card.dataset.slug);
+        return;
+      }
       b.disabled = true;
       try {
         await API.join(b.dataset.join);
         await this.show_courses();
-        this.msg.className = 'form-msg ok';
-        this.msg.textContent = 'Dítě bylo přihlášeno na kurz. Najdete ho v sekci „Moje probíhající“.';
+        this.ok('Dítě bylo přihlášeno na kurz. Najdete ho v sekci „Moje probíhající“.');
       } catch (er) { b.disabled = false; this.err(er.message); }
     };
-    this.body.oninput = (e) => { if (e.target.id === 'course-q') this.filterCatalog(); };
-    this.body.onchange = (e) => { if (e.target.id === 'only-fit') this.filterCatalog(); };
-    if (tab === 'catalog') this.filterCatalog();
+    this.body.oninput = (e) => {
+      if (e.target.id !== 'course-q') return;
+      this.cat.q = e.target.value; this.cat.limit = CAT_PAGE; this.drawCatalog();
+    };
+    this.body.onchange = (e) => {
+      if (e.target.id === 'only-fit') this.cat.onlyFit = e.target.checked;
+      else if (e.target.id === 'course-sort') this.cat.sort = e.target.value;
+      else return;
+      this.cat.limit = CAT_PAGE; this.drawCatalog();
+    };
   }
 
-  /* Okamžité filtrování karet katalogu (bez překreslení a bez dotazu na server) */
-  filterCatalog() {
-    const q = norm($('course-q')?.value || '');
-    const onlyFit = !!$('only-fit')?.checked;
-    const cards = [...this.body.querySelectorAll('.course-card[data-search]')];
-    let shown = 0;
-    for (const c of cards) {
-      const ok = (!q || c.dataset.search.includes(q)) && (!onlyFit || c.dataset.fit === '1');
-      c.hidden = !ok;
-      if (ok) shown++;
-    }
-    if ($('course-count')) $('course-count').textContent = `Zobrazeno ${shown} z ${cards.length} kurzů`;
-    if ($('course-empty')) $('course-empty').hidden = shown > 0;
+  /* Filtr + řazení v paměti, do DOM jde jen aktuální stránka karet (HTML karty se vytváří líně a pamatuje) */
+  drawCatalog() {
+    const items = this.cc?.catalog.get(String(this.cityId() || 0));
+    const host = $('catalog-list');
+    if (!items || !host) return;
+    const { q, onlyFit, sort, limit } = this.cat;
+    const nq = norm(q);
+    const list = items.filter((it) => (!nq || it.search.includes(nq)) && (!onlyFit || it.g.eligible)).sort((CAT_SORTS[sort] || CAT_SORTS.rel)[1]);
+    const shown = list.slice(0, limit);
+    host.innerHTML = shown.map((it) => it.html || (it.html = this.catalogCardHtml(it.g))).join('');
+    $('course-count').textContent = `Zobrazeno ${shown.length} z ${list.length} kurzů${list.length !== items.length ? ` (celkem ${items.length})` : ''}`;
+    $('course-empty').hidden = list.length > 0;
+    const more = $('course-more');
+    if (more) { more.hidden = list.length <= shown.length; more.textContent = `Zobrazit další (${list.length - shown.length})`; }
   }
 
   courseWhere(c) {
@@ -1184,7 +1262,7 @@ class Account {
       else action = `<p class="course-note">${c.format === 'online' ? 'Odkaz na lekci bude doplněn.' : 'Učebna bude upřesněna.'}</p>`;
       const teacher = c.teacher_name ? `${esc(c.teacher_name)}${c.teacher_exp != null ? ` · praxe ${yearsText(c.teacher_exp)}` : ''}` : 'bude upřesněn';
       return `
-      <article class="card course-card">
+      <article class="card course-card" data-slug="${esc(c.subject_slug || '')}">
         <div class="card-head"><span class="tag-opt${c.kind === 'solo' ? ' muted' : ''}">${c.kind === 'solo' ? 'Individuální 1-na-1' : 'Skupina'}</span><span class="badge free">Místo zajištěno</span></div>
         <h3>${esc(c.title)}</h3>
         <p class="where-line">${this.courseWhere(c)}</p>
@@ -1202,7 +1280,8 @@ class Account {
           <dt>Přihlášen od</dt><dd>${esc(fmtDay(sqlDate(c.joined_at)))}</dd>
         </dl>
         <div class="course-btns">
-          <button type="button" class="btn-sm" data-write="${c.id}" ${c.teacher_name ? '' : 'disabled title="Lektor zatím nebyl přiřazen"'}>Napsat učiteli</button>
+          <button type="button" class="btn-sm" data-detail="${esc(c.subject_slug || '')}">Detail kurzu</button>
+          <button type="button" class="btn-sm ghost" data-write="${c.id}" ${c.teacher_name ? '' : 'disabled title="Lektor zatím nebyl přiřazen"'}>Napsat učiteli</button>
           <button type="button" class="btn-sm ghost danger" data-leave="${c.id}" data-title="${esc(c.title)}">Odhlásit se z kurzu</button>
         </div>
       </article>`;
@@ -1226,28 +1305,26 @@ class Account {
         ? `<button type="button" class="link-btn" data-go="#/ucet/materials">Materiály kurzu (${c.materials_count})</button>`
         : '<span class="muted-s">K tomuto kurzu nejsou materiály.</span>';
       return `
-      <article class="card course-card done">
+      <article class="card course-card done" data-slug="${esc(c.subject_slug || '')}">
         <div class="card-head"><span class="badge free">Kurz dokončen</span><span class="tag-opt muted">${c.kind === 'solo' ? '1-na-1' : 'Skupina'}</span></div>
         <h3>${esc(c.title)}</h3>
         <p class="where-line">${this.courseWhere(c)}</p>
         <p class="where-line">${icon('user')}Lektor: <strong>${esc(c.teacher_name || '–')}</strong></p>
         <p class="where-line">${icon('calendar')}Dokončeno: ${c.last_lesson_at ? esc(fmtDay(c.last_lesson_at)) : '–'}</p>
         ${att}
-        <div class="course-action">${mats}</div>
+        <div class="course-action">${mats}<div style="margin-top:10px"><button type="button" class="btn-sm" data-detail="${esc(c.subject_slug || '')}">Detail kurzu</button></div></div>
       </article>`;
     }).join('')}</div>`;
   }
 
-  coursesCatalogHtml(groups) {
-    const list = [...groups].sort((x, y) => Number(y.joined) - Number(x.joined) || Number(y.eligible) - Number(x.eligible));
-    const cards = list.map((g) => {
-      let action;
-      if (g.joined) action = `<span class="joined-plate${g.is_completed ? ' done' : ''}" role="status">Přihlášeno · ${g.is_completed ? 'Dokončeno' : 'Aktivní'}</span>`;
-      else if (g.seats <= 0) action = '<button type="button" class="btn-sm" disabled>Obsazeno</button>';
-      else if (!g.eligible) action = '<button type="button" class="btn-sm" disabled title="Kurz neodpovídá věku dítěte nebo městu">Nevyhovuje věku či městu</button>';
-      else action = `<button type="button" class="btn-sm" data-join="${g.id}">Přihlásit se</button>`;
-      return `
-      <article class="card course-card" data-search="${esc(norm(`${g.title} ${g.subject}`))}" data-fit="${g.eligible ? 1 : 0}">
+  catalogCardHtml(g) {
+    let action;
+    if (g.joined) action = `<span class="joined-plate${g.is_completed ? ' done' : ''}" role="status">Přihlášeno · ${g.is_completed ? 'Dokončeno' : 'Aktivní'}</span>`;
+    else if (g.seats <= 0) action = '<button type="button" class="btn-sm" disabled>Obsazeno</button>';
+    else if (!g.eligible) action = '<button type="button" class="btn-sm" disabled title="Kurz neodpovídá věku dítěte nebo městu">Nevyhovuje věku či městu</button>';
+    else action = `<button type="button" class="btn-sm" data-join="${g.id}">Přihlásit se</button>`;
+    return `
+      <article class="card course-card" data-slug="${esc(g.subject_slug || '')}">
         <div class="card-head"><span class="tag-opt${g.kind === 'solo' ? ' muted' : ''}">${g.kind === 'solo' ? 'Individuální 1-na-1' : 'Skupina'}</span>${seatsBadge(Number(g.seats))}</div>
         <h3>${esc(g.title)}</h3>
         <p class="where-line">${this.courseWhere(g)}</p>
@@ -1256,15 +1333,20 @@ class Account {
         <div class="meta"><span class="age">${icon('users')}${g.age_min}–${g.age_max} let</span><span class="price">${czk.format(g.price)} Kč</span></div>
         <div class="course-action">${action}</div>
       </article>`;
-    }).join('');
+  }
+
+  coursesCatalogHtml() {
+    const c = this.cat;
     return `
       <div class="course-tools">
-        <input type="search" id="course-q" placeholder="Hledat kurz podle názvu…" aria-label="Hledat kurz podle názvu" autocomplete="off">
-        <label class="check"><input type="checkbox" id="only-fit"><span>Jen vhodné pro věk a město</span></label>
+        <input type="search" id="course-q" value="${esc(c.q)}" placeholder="Hledat kurz podle názvu…" aria-label="Hledat kurz podle názvu" autocomplete="off">
+        <label class="check"><input type="checkbox" id="only-fit"${c.onlyFit ? ' checked' : ''}><span>Jen vhodné pro věk a město</span></label>
+        <label>Řazení<select id="course-sort">${Object.entries(CAT_SORTS).map(([k, v]) => `<option value="${k}"${c.sort === k ? ' selected' : ''}>${v[0]}</option>`).join('')}</select></label>
       </div>
       <p class="hint" id="course-count" aria-live="polite"></p>
-      <div class="grid lessons">${cards}</div>
-      <p class="empty" id="course-empty" hidden>Žádný kurz neodpovídá hledání. Zkuste jiný název.</p>`;
+      <div class="grid lessons" id="catalog-list"></div>
+      <p class="empty" id="course-empty" hidden>Žádný kurz neodpovídá hledání. Zkuste jiný název.</p>
+      <p><button type="button" class="btn-sm ghost" id="course-more" data-more hidden></button></p>`;
   }
 
   async show_attendance() {
@@ -1333,7 +1415,7 @@ class Account {
       this.setUser(await API.me());
       lsSet('ss_city', String(this.user.city_id)); this.fillCitySelect();
       this.scope = null;                                // výchozí pohled katalogu dle formátu
-      if (first) return this.go('#/');                  // po anketě rovnou na hlavní stránku
+      if (first) return this.go('#/ucet');                  // po anketě rovnou na hlavní stránku
       this.ok('Profil byl uložen.');
     });
   }
@@ -1372,7 +1454,7 @@ class Account {
     const lessons = await API.groupLessons(gid);
     box.hidden = false;
     if (!lessons.length) { box.innerHTML = '<p class="hint">Skupina nemá v rozvrhu žádné lekce.</p>'; return; }
-    box.innerHTML = `<label>Lekce<select data-lesson>${lessons.map((l) => `<option value="${l.id}">${fmtDate(l.starts_at)}</option>`).join('')}</select></label><div data-marks></div>`;
+    box.innerHTML = `<label>Lekce<select data-lesson>${lessons.map((l) => `<option value="${l.id}">${fmtDate(l.starts_at)}${l.is_extra ? ' (mimořádná)' : ''}</option>`).join('')}</select></label><div data-marks></div>`;
     await this.loadMarks(box, gid);
   }
 
@@ -1382,32 +1464,130 @@ class Account {
     const saved = Object.fromEntries((await API.lessonMarks(sid)).map((m) => [m.user_id, m.status]));
     const ATT = { present: 'Přítomen', excused: 'Omluven', absent: 'Nepřítomen' };
     box.querySelector('[data-marks]').innerHTML = g.students.length
-      ? `<p class="hint">Neoznačení žáci jsou předvyplněni jako přítomní.</p><div class="table-wrap"><table class="tbl"><tbody>
+      ? `<p class="hint">Neoznačení žáci jsou předvyplněni jako přítomní. Po uložení se záznam zapíše do databáze.</p><div class="table-wrap"><table class="tbl"><tbody>
         ${g.students.map((s) => `<tr data-u="${s.id}"><td>${esc(s.child_name || s.full_name)}</td><td><select aria-label="Stav">
-          ${Object.entries(ATT).map(([k, t]) => `<option value="${k}"${(saved[s.id] || 'present') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></td></tr>`).join('')}
-        </tbody></table></div><button type="button" class="btn-sm" data-save="${sid}" style="margin-top:12px">Uložit docházku</button>`
-      : '';
+          ${Object.entries(ATT).map(([k, t]) => `<option value="${k}"${(saved[s.id] || 'present') === k ? ' selected' : ''}>${t}</option>`).join('')}</select></td>
+          <td><small class="muted-s">${saved[s.id] ? 'uloženo' : 'zatím neuloženo'}</small></td></tr>`).join('')}
+        </tbody></table></div>
+        <button type="button" class="btn-sm" data-save="${sid}" style="margin-top:12px">Uložit docházku</button>
+        <p class="form-msg" data-att-msg role="status"></p>`
+      : '<p class="hint">Ve skupině nejsou žádní žáci.</p>';
   }
 
   async saveAtt(btn) {
-    const marks = [...btn.closest('[data-box]').querySelectorAll('tr[data-u]')]
+    const box = btn.closest('[data-box]');
+    const gid = btn.closest('[data-g]').dataset.g;
+    const marks = [...box.querySelectorAll('tr[data-u]')]
       .map((tr) => ({ user_id: Number(tr.dataset.u), status: tr.querySelector('select').value }));
-    await API.saveMarks(btn.dataset.save, marks);
-    this.ok('Docházka byla uložena.');
+    btn.disabled = true;
+    try {
+      const r = await API.saveMarks(btn.dataset.save, marks);
+      await this.loadMarks(box, gid);                       // znovu načteno z DB = důkaz uložení
+      const m = box.querySelector('[data-att-msg]');
+      if (m) { m.className = 'form-msg ok'; m.textContent = `Docházka uložena (${r.saved} žáků).`; }
+    } catch (er) {
+      btn.disabled = false;
+      const m = box.querySelector('[data-att-msg]');
+      if (m) { m.className = 'form-msg'; m.textContent = er.message; } else this.err(er.message);
+    }
   }
 
   async show_users() {
-    const users = await API.users();
-    this.body.innerHTML = `<div class="table-wrap"><table class="tbl"><thead><tr><th>Jméno</th><th>E-mail</th><th>Role</th></tr></thead><tbody>
-      ${users.map((u) => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.email)}</td><td>
-        <select data-role="${u.id}" aria-label="Role" ${u.id === this.user.id ? 'disabled title="Vlastní roli změnit nelze"' : ''}>
-        ${Object.entries(ROLE_NAMES).map(([k, v]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}
-      </tbody></table></div>`;
+    this.usersData = await API.users();
+    if (!this.usersTab) this.usersTab = 'teacher';
+    if (this.usersQ == null) this.usersQ = '';
+    const TABS = [['teacher', 'Učitelé'], ['student', 'Studenti'], ['admin', 'Administrátoři']];
+    const count = (r) => this.usersData.filter((u) => u.role === r).length;
+    this.body.innerHTML = `
+      <div class="catalog-bar"><div class="seg" role="group" aria-label="Typ uživatele">
+        ${TABS.map(([v, t]) => `<button type="button" data-utab="${v}" aria-pressed="${this.usersTab === v}">${t} <span class="cnt">${count(v)}</span></button>`).join('')}
+      </div></div>
+      <div class="course-tools">
+        <input type="search" id="user-q" value="${esc(this.usersQ)}" autocomplete="off"
+               placeholder="Hledat podle příjmení, čísla skupiny (např. 12) nebo názvu kurzu…" aria-label="Hledat uživatele">
+      </div>
+      <p class="hint" id="user-count" aria-live="polite"></p>
+      <div id="users-list"></div>`;
+    this.drawUsers();
+    this.body.oninput = (e) => { if (e.target.id === 'user-q') { this.usersQ = e.target.value; this.drawUsers(); } };
+    this.body.onclick = (e) => {
+      const del = e.target.closest('[data-del-user]');
+      if (del) return this.deleteUser(Number(del.dataset.delUser));
+      const t = e.target.closest('[data-utab]');
+      if (!t) return;
+      this.usersTab = t.dataset.utab;
+      this.body.querySelectorAll('[data-utab]').forEach((b) => b.setAttribute('aria-pressed', String(b === t)));
+      this.drawUsers();
+    };
     this.body.onchange = async (e) => {
       const s = e.target.closest('[data-role]');
       if (!s) return;
-      try { await API.setRole(s.dataset.role, s.value); this.ok('Role byla změněna.'); } catch (er) { this.err(er.message); }
+      try { await API.setRole(s.dataset.role, s.value); await this.show_users(); this.ok('Role byla změněna.'); }
+      catch (er) { this.err(er.message); }
     };
+  }
+
+  async deleteUser(id) {
+    const u = this.usersData.find((x) => x.id === id);
+    if (!u) return;
+    const teacher = u.role === 'teacher';
+    const r = await this.dialog({
+      title: 'Smazat uživatele', big: true,
+      html: `<p class="dlg-sub">${esc(u.full_name || u.email || u.phone || '')} <span class="muted-s">(${esc(ROLE_NAMES[u.role] || u.role)})</span></p>
+        <p class="dlg-warn"><strong>Opravdu chcete smazat tohoto uživatele?</strong> Účet bude nenávratně odstraněn. ${teacher
+          ? `Jeho skupiny${u.groups.length ? ` (${u.groups.length})` : ''} zůstanou bez lektora a budete jim muset přiřadit nového.`
+          : 'Žák bude odepsán ze všech kurzů a smažou se jeho zprávy, docházka a platby.'}</p>`,
+      actions: [{ id: 'yes', label: 'Ano, smazat', cls: 'btn-sm danger' }, { id: 'no', label: 'Zrušit', cls: 'btn fill primary' }]
+    });
+    if (r !== 'yes') return;
+    try {
+      await API.delUser(id);
+      await this.show_users();                       // seznam se okamžitě obnoví
+      this.ok('Uživatel byl smazán.');
+    } catch (er) { this.err(er.message); }
+  }
+
+  /* Skupiny seskupené podle oboru a typu: „Kytara (1-na-1): Brno, Ostrava, Plzeň“; při větším počtu pod rozbalovací položkou */
+  groupsSummary(groups, open) {
+    if (!groups.length) return '<span class="muted-s">—</span>';
+    const map = new Map();
+    for (const g of groups) {
+      const key = `${g.subject}|${g.kind}`;
+      if (!map.has(key)) map.set(key, { subject: g.subject, kind: g.kind, places: new Set(), ids: [] });
+      const e = map.get(key);
+      e.places.add(g.format === 'online' ? 'Online' : (g.city || 'Prezenčně'));
+      e.ids.push(g.id);
+    }
+    const lines = [...map.values()].sort((a, b) => COLL.compare(a.subject, b.subject) || a.kind.localeCompare(b.kind));
+    const ul = `<ul style="margin:0;padding:0;list-style:none;display:grid;gap:4px;font-size:.88rem">${lines.map((e) =>
+      `<li title="Skupiny: ${e.ids.map((i) => '#' + i).join(', ')}"><strong>${esc(e.subject)}</strong> <span class="muted-s">(${e.kind === 'solo' ? '1-na-1' : 'skupina'})</span>: ${[...e.places].sort((a, b) => COLL.compare(a, b)).map(esc).join(', ')}</li>`).join('')}</ul>`;
+    if (lines.length <= 3) return ul;
+    return `<details${open ? ' open' : ''}><summary class="link-btn" style="cursor:pointer">Zobrazit všechny skupiny (${groups.length}) ▾</summary><div style="margin-top:8px">${ul}</div></details>`;
+  }
+
+  drawUsers() {
+    const host = $('users-list');
+    if (!host) return;
+    const surname = (u) => u.last_name || String(u.full_name || '').trim().split(/\s+/).slice(-1)[0] || '';
+    const q = norm(this.usersQ);
+    const byNumber = /^#?\d+$/.test(q) ? q.replace('#', '') : null;       // číslo skupiny = přesná shoda s ID
+    const match = (u) => {
+      if (!q) return true;
+      if (byNumber) return u.groups.some((g) => String(g.id) === byNumber);
+      return norm([u.full_name, u.email, u.phone, ...u.groups.flatMap((g) => [g.title, g.subject])].join(' ')).includes(q);
+    };
+    const inTab = this.usersData.filter((u) => u.role === this.usersTab);
+    const list = inTab.filter(match).sort((a, b) => COLL.compare(surname(a), surname(b)));
+    $('user-count').textContent = `Zobrazeno ${list.length} z ${inTab.length}`;
+    host.innerHTML = list.length ? `<div class="table-wrap"><table class="tbl"><thead><tr>
+        <th>Jméno</th><th>Kontakt</th><th>${this.usersTab === 'teacher' ? 'Vedené skupiny' : 'Skupiny a kurzy'}</th><th>Role</th><th></th></tr></thead><tbody>
+      ${list.map((u) => `<tr><td><strong>${esc(u.full_name || '—')}</strong></td>
+        <td>${esc(u.email || u.phone || '')}</td>
+        <td>${this.groupsSummary(u.groups, !!q)}</td>
+        <td><select data-role="${u.id}" aria-label="Role" ${u.id === this.user.id ? 'disabled title="Vlastní roli změnit nelze"' : ''}>
+          ${Object.entries(ROLE_NAMES).map(([k, v]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
+        <td>${u.role !== 'admin' && u.id !== this.user.id ? `<button type="button" class="icon-btn" data-del-user="${u.id}" style="color:var(--bad)" aria-label="Smazat uživatele ${esc(u.full_name || '')}" title="Smazat uživatele">${icon('trash')}</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="empty">Nikdo neodpovídá hledání.</p>';
   }
 
   async show_catalog() {
@@ -1420,7 +1600,7 @@ class Account {
         <ul class="chips">${subjects.map((s) => `<li>${esc(s.title)}${s.formats !== 'both' ? ` <small class="muted-s">${s.formats === 'group' ? 'skupina' : '1-na-1'}</small>` : ''}<button type="button" data-del-subject="${s.id}" aria-label="Smazat obor ${esc(s.title)}">×</button></li>`).join('') || '<li class="hint">Zatím žádné obory.</li>'}</ul>
         <form id="subj-form" class="form-row" style="margin-top:14px">
           <label>Název<input name="title" required maxlength="60"></label>
-          <label>Kód (slug)<input name="slug" required pattern="[a-z0-9\\-]{2,60}" placeholder="napr-sachy"></label>
+          <label>Kód (slug)<input name="slug" pattern="[a-z0-9\\-]{2,60}" placeholder="vygeneruje se z názvu"></label>
           <label>Kategorie<select name="category">${Object.entries(CATEGORY_TITLES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           <label>Formáty<select name="formats">${Object.entries(FORMAT_TITLES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           <button class="btn fill" type="submit">Přidat obor</button></form></div>
@@ -1438,8 +1618,8 @@ class Account {
         <label>Třída do<input name="grade_max" type="number" min="1" max="13" placeholder="13" style="width:80px" title="Jen školní předměty (1–13)"></label>
         <label>Cena (Kč)<input name="price" type="number" min="0" required style="width:110px"></label>
         <button class="btn fill" type="submit">Vytvořit</button></div></form>
-      <div class="table-wrap"><table class="tbl"><thead><tr><th>Skupina</th><th>Obor</th><th>Město</th><th>Učitel</th><th>Cena</th><th>Míst</th><th>Obsazeno</th><th></th></tr></thead><tbody>
-      ${groups.map((g) => `<tr data-gid="${g.id}"><td>${esc(g.title)}</td><td>${esc(g.subject)}</td><td>${g.format === 'online' ? 'Online' : esc(g.city_name || '–')}</td>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>#</th><th>Skupina</th><th>Obor</th><th>Město</th><th>Učitel</th><th>Cena</th><th>Míst</th><th>Obsazeno</th><th></th></tr></thead><tbody>
+      ${groups.map((g) => `<tr data-gid="${g.id}"><td>#${g.id}</td><td>${esc(g.title)}</td><td>${esc(g.subject)}</td><td>${g.format === 'online' ? 'Online' : esc(g.city_name || '–')}</td>
         <td><select name="teacher" aria-label="Učitel">${teacherOpts(g.teacher_id)}</select></td>
         <td><input name="price" type="number" min="0" value="${g.price}" style="width:90px" aria-label="Cena"></td>
         <td><input name="capacity" type="number" min="${Math.max(1, g.taken)}" value="${g.capacity}" style="width:70px" aria-label="Míst"></td>
@@ -1447,37 +1627,66 @@ class Account {
       </tbody></table></div>`;
 
     const reload = async (t) => { await this.show_catalog(); this.ok(t); };
-    this.bind('subj-form', async (f) => { await API.addSubject(f); await reload('Obor byl přidán.'); });
+    const refreshSite = async () => {                     // veřejný web hned uvidí nový obor/skupinu
+      if (window.site) { await window.site.model.load(); window.site.renderHome(); window.site.render(); }
+    };
+    const slugify = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+
+    this.bind('subj-form', async (f) => {
+      const title = f.title.trim();
+      const slug = f.slug.trim() || slugify(title);
+      if (!title) throw new Error('Zadejte název oboru.');
+      if (!/^[a-z0-9-]{2,60}$/.test(slug)) throw new Error('Kód oboru smí obsahovat jen a–z, 0–9 a pomlčku (2–60 znaků).');
+      await API.addSubject({ ...f, title, slug });
+      await reload(`Obor „${title}“ byl přidán.`);
+      refreshSite();
+    });
+
     const gf = $('group-form');
+    const subjById = (id) => subjects.find((x) => String(x.id) === String(id));
     const syncCity = () => { gf.city_id.disabled = gf.format.value === 'online'; };
-    gf.format.addEventListener('change', syncCity); syncCity();
-    const sportIds = new Set(subjects.filter((x) => x.category === 'sport').map((x) => String(x.id)));
-    const syncSport = () => {                                 // sport se vyučuje jen prezenčně
-      const sport = sportIds.has(gf.subject_id.value);
-      gf.format.querySelector('option[value="online"]').disabled = sport;
+    const syncSubject = () => {
+      const sub = subjById(gf.subject_id.value);
+      const sport = sub?.category === 'sport';
+      gf.format.querySelector('option[value="online"]').disabled = sport;          // sport jen prezenčně
       if (sport && gf.format.value === 'online') gf.format.value = 'onsite';
+      [...gf.kind.options].forEach((o) => { o.disabled = !!sub && sub.formats !== 'both' && sub.formats !== o.value; });
+      if (gf.kind.selectedOptions[0]?.disabled) gf.kind.value = sub.formats;        // obor jen 1-na-1 / jen skupina
       syncCity();
     };
-    gf.subject_id.addEventListener('change', syncSport); syncSport();
+    gf.format.addEventListener('change', syncCity);
+    gf.subject_id.addEventListener('change', syncSubject);
+    syncSubject();
+
     this.bind('group-form', async (f) => {
-      await API.addGroup({ ...f, grade_min: f.grade_min ? Number(f.grade_min) : null, grade_max: f.grade_max ? Number(f.grade_max) : null, city_id: f.format === 'online' ? null : Number(f.city_id), subject_id: Number(f.subject_id), teacher_id: f.teacher_id ? Number(f.teacher_id) : null,
+      if (!f.title.trim()) throw new Error('Zadejte název skupiny.');
+      if (Number(f.age_min) > Number(f.age_max)) throw new Error('Věk „od“ nesmí být větší než věk „do“.');
+      const school = subjById(f.subject_id)?.category === 'subjects';
+      const gmin = school && f.grade_min ? Number(f.grade_min) : null, gmax = school && f.grade_max ? Number(f.grade_max) : null;
+      if ((gmin == null) !== (gmax == null) || (gmin != null && gmin > gmax)) throw new Error('Vyplňte obě hodnoty ročníku (od ≤ do) nebo žádnou.');
+      await API.addGroup({ ...f, title: f.title.trim(), grade_min: gmin, grade_max: gmax,
+        city_id: f.format === 'online' ? null : Number(f.city_id), subject_id: Number(f.subject_id),
+        teacher_id: f.teacher_id ? Number(f.teacher_id) : null,
         age_min: Number(f.age_min), age_max: Number(f.age_max), capacity: Number(f.capacity), price: Number(f.price) });
-      await reload('Skupina byla vytvořena.');
+      await reload(`Skupina „${f.title.trim()}“ byla vytvořena.`);
+      refreshSite();
     });
+
     this.body.onclick = async (e) => {
       const d = e.target.closest('[data-del-subject]');
-      const s = e.target.closest('[data-save-group]');
+      const sv = e.target.closest('[data-save-group]');
       try {
         if (d && confirm('Smazáním oboru se smažou i všechny jeho skupiny a lekce. Pokračovat?')) {
-          await API.delSubject(d.dataset.delSubject); await reload('Obor byl smazán.');
+          await API.delSubject(d.dataset.delSubject); await reload('Obor byl smazán.'); refreshSite();
         }
-        if (s) {
-          const tr = s.closest('tr');
+        if (sv) {
+          const tr = sv.closest('tr');
           await API.saveGroup(tr.dataset.gid, {
             teacher_id: tr.querySelector('[name=teacher]').value ? Number(tr.querySelector('[name=teacher]').value) : null,
             price: Number(tr.querySelector('[name=price]').value), capacity: Number(tr.querySelector('[name=capacity]').value)
           });
-          this.ok('Skupina byla uložena.');
+          this.ok('Skupina byla uložena.'); refreshSite();
         }
       } catch (er) { this.err(er.message); }
     };

@@ -249,7 +249,7 @@ const initials = (name) => String(name || '?').split(/\s+/).map((w) => w[0]).sli
 /* Lektor kurzu, který ještě nemá vypsané skupiny (plánované kurzy) */
 const TEACHER_FALLBACK = {
   sport: ['Martin Dvořák', 12], subjects: ['Eva Procházková', 15], languages: ['Kateřina Veselá', 9], music: ['Tomáš Beneš', 14],
-  art: ['Lenka Marešová', 11], coding: ['Ondřej Kučera', 8], other: ['Pavel Jelínek', 10]
+  creative: ['Lenka Marešová', 11], coding: ['Ondřej Kučera', 8], other: ['Pavel Jelínek', 10]
 };
 const pluralObor = (n) => n === 1 ? 'obor' : n >= 2 && n <= 4 ? 'obory' : 'oborů';
 const seatsText = (n) => n === 1 ? 'Zbývá 1 místo' : n >= 2 && n <= 3 ? `Zbývají ${n} místa` : 'Volná místa';
@@ -296,7 +296,7 @@ class CatalogModel {
       for (const s of data.subjects || []) {
         this.meta[s.slug] = { opens_on: s.opens_on || null };
         if (known.has(s.slug)) continue;
-        this.lessons.push(lesson(s.slug, s.title, dirs.has(s.category === 'creative' ? 'art' : s.category) ? (s.category === 'creative' ? 'art' : s.category) : 'other',
+        this.lessons.push(lesson(s.slug, s.title, dirs.has(s.category) ? s.category : 'other',
           s.formats === 'group' ? GROUP_ONLY : s.formats === 'solo' ? SOLO_ONLY : BOTH));
       }
       this.failed = false;
@@ -698,6 +698,7 @@ class Site {
 
   groupRow(g) {
     const full = g.seats <= 0;
+    const mine = !!window.account?.myGroupIds?.has(g.id);        // žák už je v této skupině zapsán
     const where = g.format === 'online' ? `${icon('globe')}Online` : `${icon('pin')}${esc(this.cityName(g.city_id) || 'Prezenčně')}`;
     const seatsCls = full ? 'full' : g.seats <= 3 ? 'few' : 'free';
     return `<li class="grp-row">
@@ -709,7 +710,7 @@ class Site {
       <div class="grp-side">
         <span class="grp-price">${czk.format(g.price)} Kč<small> / měsíc</small></span>
         <span class="opt-seats ${seatsCls}">${full ? 'Obsazeno' : seatsText(g.seats)}</span>
-        <button type="button" class="btn fill btn-enroll" data-enroll-group="${g.id}" ${full ? 'disabled' : ''}>Zapsat se na kurz</button>
+        <button type="button" class="btn fill btn-enroll" data-enroll-group="${g.id}" ${full || mine ? 'disabled' : ''}>${mine ? 'Již zapsáno' : 'Zapsat se na kurz'}</button>
       </div>
     </li>`;
   }
@@ -807,6 +808,8 @@ class Site {
         <li>${icon('users')}<span><small>Věk</small>${a0}–${a1} let</span></li>
         <li>${icon('book')}<span><small>Pro koho</small>${esc(d.who)}${grades && l.direction === 'subjects' ? ` · ${grades[0]}.–${grades[1]}. třída` : ''}</span></li>
       </ul>
+      <section class="course-sec"><h3>O kurzu</h3>
+        <p>Kurz <strong>${esc(l.title)}</strong> patří do oboru ${esc(dir?.title || '')}${dir?.blurb ? ` (${esc(dir.blurb.toLowerCase())})` : ''}. ${esc(d.who)}. Formát výuky: ${esc(tag.text.replace(/^Dostupné: /, '').toLowerCase())}; délka kurzu ${esc(dur)}.</p></section>
       <section class="course-sec"><h3>Čemu se dítě naučí</h3>
         <ul class="skills">${d.skills.map((s) => `<li>${icon('spark')}${esc(s)}</li>`).join('')}</ul></section>
       <section class="course-sec"><h3>Program kurzu</h3><ol class="program">${program}</ol></section>
@@ -832,6 +835,8 @@ class Site {
     btn.disabled = true;
     try {
       await Api.join(id);
+      acc.myGroupIds?.add(id);
+      if (acc.tab === 'courses') acc.show_courses().catch(() => {});   // kabinet zobrazí nový kurz
       say('Hotovo, dítě je zapsáno na kurz. Najdete ho v kabinetu v sekci Moje kurzy.', true);
       await this.model.load();
       this.render();

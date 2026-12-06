@@ -3,13 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="SmartSchool — kroužky a kurzy pro děti v Praze, Brně, Ostravě, Plzni a Olomouci.">
+<meta name="description" content="SmartSchool — kroužky a kurzy pro děti v Praze, Brně, Ostravě, Plzni, Olomouci a Českých Budějovicích.">
 <title>SmartSchool — rozvíjející škola</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="cabinet.css">
+<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="cabinet.css?v=4">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -45,6 +45,7 @@
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
     <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10.5 9-7.5 9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
   </defs>
 </svg>
@@ -65,7 +66,7 @@
     </div>
     </div>
     <nav class="menu" id="main-menu" aria-label="Hlavní navigace">
-      <a href="#/" data-home class="menu-home">Hlavní stránka</a>
+      <a href="#/home" data-home class="menu-home">Hlavní stránka</a>
       <a href="#directions">Obory</a>
       <a href="#contacts">Kontakty</a>
     </nav>
@@ -127,7 +128,7 @@
 
 <main class="page" id="page" hidden>
   <div class="wrap">
-    <a href="#" class="back"><svg class="ico"><use href="#i-arrow-left"/></svg>Zpět na hlavní stránku</a>
+    <a href="#/home" class="back"><svg class="ico"><use href="#i-arrow-left"/></svg>Zpět na hlavní stránku</a>
     <h1 id="p-title"></h1>
     <p class="where" id="p-where"></p>
 
@@ -212,7 +213,7 @@
       <nav class="cab-nav" id="cab-nav" aria-label="Sekce kabinetu"></nav>
 
       <div class="cab-foot">
-        <a href="#" class="cab-item" id="cab-home" data-home>
+        <a href="#/home" class="cab-item" id="cab-home" data-home>
           <svg class="ico" aria-hidden="true"><use href="#i-home"/></svg><span>Na hlavní stránku</span>
         </a>
         <button type="button" class="cab-item" id="btn-logout" data-logout>
@@ -284,7 +285,7 @@
   </div>
 </footer>
 
-<script src="site.js"></script>
-<script src="cabinet.js"></script>
+<script src="site.js?v=4"></script>
+<script src="cabinet.js?v=4"></script>
 </body>
 </html>

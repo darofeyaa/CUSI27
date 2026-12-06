@@ -33,7 +33,8 @@ app.use((req, res, next) => {
     return res.status(404).end();
   next();
 });
-app.use(express.static(__dirname, { dotfiles: 'ignore', index: 'index.html' }));
+/* no-cache: prohlížeč musí při každém načtení ověřit, zda se JS/CSS změnilo (jinak může běžet zastaralý cabinet.js) */
+app.use(express.static(__dirname, { dotfiles: 'ignore', index: 'index.html', setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 
 db.exec(`
 PRAGMA foreign_keys = ON;
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS roles (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT N
 INSERT OR IGNORE INTO roles VALUES (1,'student','Žák'),(2,'teacher','Učitel'),(3,'admin','Administrátor');
 
 CREATE TABLE IF NOT EXISTS cities (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, name TEXT NOT NULL);
-INSERT OR IGNORE INTO cities (slug, name) VALUES ('praha','Praha'),('brno','Brno'),('ostrava','Ostrava'),('plzen','Plzeň'),('olomouc','Olomouc');
+INSERT OR IGNORE INTO cities (slug, name) VALUES ('praha','Praha'),('brno','Brno'),('ostrava','Ostrava'),('plzen','Plzeň'),('olomouc','Olomouc'),('ceske-budejovice','České Budějovice');
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,6 +174,7 @@ db.exec(`CREATE TABLE IF NOT EXISTS course_notifications (
   email TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (subject_id, email));`);
 if (!hasCol('groups', 'grade_min')) db.exec('ALTER TABLE groups ADD COLUMN grade_min INTEGER');
 if (!hasCol('groups', 'grade_max')) db.exec('ALTER TABLE groups ADD COLUMN grade_max INTEGER');
+if (!hasCol('schedule', 'is_extra')) db.exec('ALTER TABLE schedule ADD COLUMN is_extra INTEGER NOT NULL DEFAULT 0');   // mimořádná lekce přidaná učitelem
 
 /* Základní nabídka oborů (musí odpovídat CATALOG v site.js). Seed proběhne jen jednou (PRAGMA user_version),
    takže smazaný obor se po restartu nevrací. formats: group = jen skupinové, solo = jen individuální, both = obojí. */
@@ -204,6 +206,18 @@ if (db.prepare('PRAGMA user_version').get().user_version < 2) {
   catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_groups_filter ON groups (format, city_id, age_min, age_max)');
+/* Výkon: katalog i „Moje kurzy“ počítají pro každou skupinu korelované poddotazy (lekce, místa, docházka) –
+   bez těchto indexů končí každý z nich plným průchodem tabulkou. */
+db.exec(`
+CREATE INDEX IF NOT EXISTS idx_schedule_group ON schedule (group_id, starts_at);
+CREATE INDEX IF NOT EXISTS idx_schedule_start ON schedule (starts_at);
+CREATE INDEX IF NOT EXISTS idx_attendance_user ON attendance (user_id);
+CREATE INDEX IF NOT EXISTS idx_materials_group ON materials (group_id);
+CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (group_id, student_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_gs_user ON group_students (user_id);
+CREATE INDEX IF NOT EXISTS idx_groups_teacher ON groups (teacher_id);
+CREATE INDEX IF NOT EXISTS idx_groups_subject ON groups (subject_id);
+`);
 
 /* ---------- Migrace v6: role „Žák“, notifikace, platby, přečtení zpráv, sport jen prezenčně ---------- */
 db.exec("UPDATE roles SET name = 'Žák' WHERE id = 1");
@@ -393,7 +407,7 @@ const seedCatalog = () => {
     }
     run('UPDATE users SET experience_years = 7 WHERE email = ? AND experience_years IS NULL', TEST_EMAIL.teacher);
 
-    const cities = all('SELECT id, slug FROM cities ORDER BY id');
+    const cities = all('SELECT id, slug, name FROM cities ORDER BY id');
     const subjects = all('SELECT id, slug, title, category FROM subjects ORDER BY id');
     let n = 0;
     subjects.forEach((s, si) => {
@@ -401,7 +415,7 @@ const seedCatalog = () => {
       if (!seed) return;                                   // plánované kurzy: bez skupin
       const [amin, amax, gp, sp] = seed;
       const teacher = teacherBy[s.category] ?? teacherBy.other;
-      const places = [{ format: 'online', city: null, label: 'online' }, ...cities.map((c) => ({ format: 'onsite', city: c.id, label: c.slug }))];
+      const places = [{ format: 'online', city: null, label: 'online', name: 'Online' }, ...cities.map((c) => ({ format: 'onsite', city: c.id, label: c.slug, name: c.name }))];
       for (const [kind, price] of [['group', gp], ['solo', sp]]) {
         if (price == null) continue;
         places.forEach((p, pi) => {
@@ -409,7 +423,7 @@ const seedCatalog = () => {
           if (one('SELECT 1 FROM groups WHERE subject_id = ? AND kind = ? AND format = ? AND city_id IS ?', s.id, kind, p.format, p.city)) return;
           const h = si * 7 + pi * 3 + (kind === 'solo' ? 5 : 0);
           const cap = kind === 'group' ? GROUP_CAPS[h % GROUP_CAPS.length] : SOLO_CAPS[h % SOLO_CAPS.length];
-          const cityName = p.format === 'online' ? 'Online' : { praha: 'Praha', brno: 'Brno', ostrava: 'Ostrava', plzen: 'Plzeň', olomouc: 'Olomouc' }[p.label] || p.label;
+          const cityName = p.name;
           const school = s.category === 'subjects';
           const gmin = school ? Math.min(13, Math.max(1, amin - 5)) : null;
           const gmax = school ? Math.min(13, Math.max(1, amax - 5)) : null;
@@ -519,6 +533,38 @@ const seedExtras = () => {
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 };
 
+/* Demo skupiny pro nově přidané město (jednorázově, PRAGMA user_version 7) */
+const seedNewCity = (slug) => {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 7) return;
+  const city = one('SELECT id, name FROM cities WHERE slug = ?', slug);
+  if (!city) return;
+  db.exec('BEGIN');
+  try {
+    let n = 0;
+    all('SELECT id, slug, title, category FROM subjects ORDER BY id').forEach((s, si) => {
+      const seed = CATALOG_SEED[s.slug];
+      if (!seed) return;
+      const [amin, amax, gp, sp] = seed;
+      const teacher = one('SELECT teacher_id FROM groups WHERE subject_id = ? AND teacher_id IS NOT NULL ORDER BY id LIMIT 1', s.id)?.teacher_id ?? null;
+      for (const [kind, price] of [['group', gp], ['solo', sp]]) {
+        if (price == null) continue;
+        if (one("SELECT 1 FROM groups WHERE subject_id = ? AND kind = ? AND format = 'onsite' AND city_id = ?", s.id, kind, city.id)) continue;
+        const h = si * 7 + 11;
+        const cap = kind === 'group' ? GROUP_CAPS[h % GROUP_CAPS.length] : SOLO_CAPS[h % SOLO_CAPS.length];
+        const school = s.category === 'subjects';
+        run(`INSERT INTO groups (subject_id, teacher_id, title, kind, format, city_id, age_min, age_max, capacity, price, grade_min, grade_max)
+             VALUES (?,?,?,?,'onsite',?,?,?,?,?,?,?)`,
+          s.id, teacher, `${s.title} – ${kind === 'solo' ? '1-na-1' : 'skupina'} (${city.name})`, kind, city.id, amin, amax, cap, price,
+          school ? Math.min(13, Math.max(1, amin - 5)) : null, school ? Math.min(13, Math.max(1, amax - 5)) : null);
+        n++;
+      }
+    });
+    db.exec('PRAGMA user_version = 7');
+    db.exec('COMMIT');
+    console.log(`[DEV] ${city.name}: přidáno ${n} demo skupin.`);
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+};
+
 const seedDemo = () => {
   if (one('SELECT 1 FROM users WHERE email = ?', TEST_EMAIL.teacher)) return;
   db.exec('BEGIN');
@@ -584,6 +630,7 @@ if (DEV_SWITCH) {
   seedCatalog();
   seedStudentCourses();
   seedExtras();
+  seedNewCity('ceske-budejovice');
   app.get('/api/dev/status', (req, res) => res.json({ dev: true }));
   app.post('/api/dev/switch-role', wrap(async (req, res) => {
     const email = TEST_EMAIL[req.body?.role];
@@ -842,7 +889,7 @@ app.get('/api/catalog', wrap(async (req, res) => {
 }));
 
 app.get('/api/cities', wrap(async (req, res) => {
-  res.json(all('SELECT id, slug, name FROM cities ORDER BY name'));
+  res.json(all('SELECT id, slug, name FROM cities').sort((a, b) => a.name.localeCompare(b.name, 'cs')));   // české řazení (Č za C)
 }));
 
 /* Odběr upozornění na otevření plánovaného kurzu (veřejné, bez přihlášení) */
@@ -906,7 +953,7 @@ const catalogOf = (userId, { scope = 'all', cityOverride } = {}) => {
   const params = { uid: userId, age, city: cityId ?? -1 };
   const sql =
     `SELECT g.id, g.title, g.kind, g.format, g.city_id, ci.name AS city_name, g.age_min, g.age_max, g.capacity, g.price,
-            s.title AS subject, t.full_name AS teacher_name,
+            s.title AS subject, s.slug AS subject_slug, t.full_name AS teacher_name,
             g.capacity - (SELECT COUNT(*) FROM group_students x WHERE x.group_id = g.id) AS seats,
             EXISTS (SELECT 1 FROM group_students y WHERE y.group_id = g.id AND y.user_id = :uid) AS joined,
             (:age BETWEEN g.age_min AND g.age_max AND (g.format = 'online' OR g.city_id = :city)) AS eligible,
@@ -933,7 +980,7 @@ app.get('/api/groups', auth('student'), needProfile, wrap(async (req, res) => {
 app.get('/api/student/my-courses', auth('student'), needProfile, wrap(async (req, res) => {
   const uid = req.user.id;
   const groups = all(
-    `SELECT g.id, g.title, g.kind, g.format, g.price, g.age_min, g.age_max, g.capacity, ci.name AS city_name, s.title AS subject,
+    `SELECT g.id, g.title, g.kind, g.format, g.price, g.age_min, g.age_max, g.capacity, ci.name AS city_name, s.title AS subject, s.slug AS subject_slug,
             t.full_name AS teacher_name, t.experience_years AS teacher_exp, gs.joined_at
        FROM group_students gs JOIN groups g ON g.id = gs.group_id JOIN subjects s ON s.id = g.subject_id
        LEFT JOIN cities ci ON ci.id = g.city_id LEFT JOIN users t ON t.id = g.teacher_id
@@ -965,6 +1012,8 @@ app.get('/api/student/my-courses', auth('student'), needProfile, wrap(async (req
 app.post('/api/groups/:id/join', auth('student'), needProfile, wrap(async (req, res) => {
   const p = one('SELECT date_of_birth, city_id FROM children_profiles WHERE user_id = ?', req.user.id);
   const age = ageFrom(p?.date_of_birth);
+  if (one('SELECT 1 FROM group_students WHERE group_id = ? AND user_id = ?', Number(req.params.id), req.user.id))
+    return fail(res, 409, 'Na tento kurz již jste přihlášeni.');
   const r = run(
     `INSERT OR IGNORE INTO group_students (group_id, user_id)
      SELECT g.id, :uid FROM groups g
@@ -1073,7 +1122,7 @@ app.get('/api/schedule', auth(), needProfile, wrap(async (req, res) => {
   const ranged = from && to;
   if (ranged && (isNaN(new Date(from)) || isNaN(new Date(to)))) return fail(res, 400, 'Neplatné období.');
   const rows = all(
-    `SELECT DISTINCT sc.id, sc.starts_at, sc.ends_at, sc.room, sc.online_url,
+    `SELECT DISTINCT sc.id, sc.starts_at, sc.ends_at, sc.room, sc.online_url, sc.is_extra,
             g.id AS group_id, g.title AS group_title, g.format, g.kind, s.title AS subject,
             ci.name AS city_name, t.full_name AS teacher_name
        FROM schedule sc JOIN groups g ON g.id = sc.group_id JOIN subjects s ON s.id = g.subject_id
@@ -1173,18 +1222,24 @@ app.get('/api/attendance/lesson/:id', auth('teacher', 'admin'), wrap(async (req,
 }));
 
 app.put('/api/attendance/lesson/:id', auth('teacher', 'admin'), wrap(async (req, res) => {
-  const sc = one('SELECT group_id FROM schedule WHERE id = ?', req.params.id);
+  const lessonId = Number(req.params.id);
+  const sc = one('SELECT group_id FROM schedule WHERE id = ?', lessonId);
   if (!sc) return fail(res, 404, 'Lekce nenalezena.');
   if (!ownsGroup(req.user, sc.group_id)) return fail(res, 403, NO_ACCESS);
-  const marks = Array.isArray(req.body.marks) ? req.body.marks : [];
-  for (const m of marks) {
-    if (!STATUSES.includes(m.status)) continue;
-    run(`INSERT INTO attendance (schedule_id, user_id, status)
-         SELECT ?1, gs.user_id, ?3 FROM group_students gs WHERE gs.group_id = ?4 AND gs.user_id = ?2
-         ON CONFLICT (schedule_id, user_id) DO UPDATE SET status = excluded.status`,
-      req.params.id, m.user_id, m.status, sc.group_id);
-  }
-  res.json({ ok: true });
+  const members = new Set(studentsOf(sc.group_id));
+  const valid = (Array.isArray(req.body.marks) ? req.body.marks : [])
+    .map((m) => ({ user_id: Number(m.user_id), status: m.status }))
+    .filter((m) => STATUSES.includes(m.status) && members.has(m.user_id));
+  if (!valid.length) return fail(res, 400, 'Nebyl předán žádný platný záznam docházky.');
+  db.exec('BEGIN');
+  try {
+    // záznam = (lekce, žák); lekce nese skupinu (kurz) i datum
+    for (const m of valid)
+      run(`INSERT INTO attendance (schedule_id, user_id, status) VALUES (?,?,?)
+           ON CONFLICT (schedule_id, user_id) DO UPDATE SET status = excluded.status`, lessonId, m.user_id, m.status);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true, saved: valid.length });
 }));
 
 /* ---------- Učitel ---------- */
@@ -1205,21 +1260,59 @@ app.get('/api/teacher/groups', auth('teacher'), wrap(async (req, res) => {
 app.get('/api/teacher/groups/:id/lessons', auth('teacher'), wrap(async (req, res) => {
   if (!ownsGroup(req.user, req.params.id)) return fail(res, 403, NO_ACCESS);
   res.json(all(
-    `SELECT id, starts_at FROM schedule WHERE group_id = ?
-        AND starts_at BETWEEN datetime('now', '-60 days') AND datetime('now', '+30 days')
+    `SELECT id, starts_at, ends_at, is_extra FROM schedule WHERE group_id = ?
+        AND starts_at BETWEEN strftime('%Y-%m-%dT%H:%M:%fZ','now','-90 days') AND strftime('%Y-%m-%dT%H:%M:%fZ','now','+60 days')
       ORDER BY starts_at DESC`, req.params.id));
+}));
+
+/* Učitel přidá mimořádnou / nestandardní lekci mimo pravidelný rozvrh (jen do svých skupin) */
+app.post('/api/teacher/schedule', auth('teacher'), wrap(async (req, res) => {
+  const { group_id, starts_at, ends_at, room, online_url } = req.body;
+  const gid = Number(group_id);
+  const g = one(`SELECT g.id, g.title, s.title AS subject FROM groups g JOIN subjects s ON s.id = g.subject_id
+                  WHERE g.id = ? AND g.teacher_id = ?`, gid, req.user.id);
+  if (!g) return fail(res, 403, NO_ACCESS);
+  const start = new Date(starts_at), end = new Date(ends_at);
+  if (isNaN(start) || isNaN(end) || !(end > start)) return fail(res, 400, 'Zadejte platný začátek a konec (konec musí být po začátku).');
+  if (end - start > 8 * 36e5) return fail(res, 400, 'Lekce nemůže trvat déle než 8 hodin.');
+  if (start <= new Date()) return fail(res, 400, 'Termín musí být v budoucnosti.');
+  if (online_url && !isHttp(online_url)) return fail(res, 400, 'Neplatný online odkaz.');
+  const s = start.toISOString(), e = end.toISOString();
+  const clash = one(`SELECT sc.id FROM schedule sc JOIN groups x ON x.id = sc.group_id
+                      WHERE x.teacher_id = ? AND sc.starts_at < ? AND sc.ends_at > ?`, req.user.id, e, s);
+  if (clash) return fail(res, 409, 'V tomto čase už máte jinou lekci.');
+  run(`INSERT INTO schedule (group_id, starts_at, ends_at, room, online_url, changed_by, is_extra) VALUES (?,?,?,?,?,?,1)`,
+    gid, s, e, room ? String(room).trim().slice(0, 20) || null : null, online_url || null, req.user.id);
+  const notified = notifyStudents(gid, 'schedule', 'Mimořádná lekce v rozvrhu', `${g.subject} – ${g.title}: ${csDate(s)}.`, '#/ucet/schedule', req.user.id);
+  res.status(201).json({ ok: true, notified });
 }));
 
 /* ---------- Chat ---------- */
 app.get('/api/conversations', auth(), needProfile, wrap(async (req, res) => {
   const { id, role } = req.user;
-  const scope = { student: 'gs.user_id = ?1', teacher: 'g.teacher_id = ?1', admin: '?1 = ?1' }[role];
-  // nepřečtené: žák počítá zprávy od ostatních, učitel / admin zprávy žáků
-  const unread = role === 'student' ? 'm.sender_id != ?1' : 'm.sender_id = m.student_id';
+  if (role === 'student') {
+    // jen lektoři skupin, kde je žák zapsán (probíhající i dokončené); jedna konverzace na lektora, titulek = jméno lektora
+    const rows = all(
+      `SELECT g.id AS group_id, g.teacher_id, g.title AS group_title, COALESCE(NULLIF(t.full_name, ''), t.email) AS teacher_name
+         FROM group_students gs JOIN groups g ON g.id = gs.group_id JOIN users t ON t.id = g.teacher_id
+        WHERE gs.user_id = ? ORDER BY gs.joined_at DESC, g.id DESC`, id);
+    const byTeacher = new Map();
+    for (const r of rows) {
+      if (!byTeacher.has(r.teacher_id))
+        byTeacher.set(r.teacher_id, { group_id: r.group_id, student_id: id, teacher_id: r.teacher_id,
+          label: r.teacher_name, teacher_name: r.teacher_name, group_title: r.group_title, group_ids: [] });
+      byTeacher.get(r.teacher_id).group_ids.push(r.group_id);
+    }
+    const list = [...byTeacher.values()].map((c) => ({ ...c, unread: one(
+      `SELECT COUNT(*) AS n FROM messages WHERE student_id = ? AND sender_id != student_id AND read_at IS NULL
+          AND group_id IN (${c.group_ids.map(() => '?').join(',')})`, id, ...c.group_ids).n }));
+    return res.json(list.sort((a, b) => a.label.localeCompare(b.label, 'cs')));
+  }
+  const scope = { teacher: 'g.teacher_id = ?1', admin: '?1 = ?1' }[role];
   res.json(all(
     `SELECT g.id AS group_id, u.id AS student_id, u.full_name || ' — ' || g.title AS label, g.title AS group_title,
             t.full_name AS teacher_name,
-            (SELECT COUNT(*) FROM messages m WHERE m.group_id = g.id AND m.student_id = u.id AND m.read_at IS NULL AND ${unread}) AS unread
+            (SELECT COUNT(*) FROM messages m WHERE m.group_id = g.id AND m.student_id = u.id AND m.read_at IS NULL AND m.sender_id = m.student_id) AS unread
        FROM group_students gs JOIN groups g ON g.id = gs.group_id JOIN users u ON u.id = gs.user_id
        LEFT JOIN users t ON t.id = g.teacher_id
       WHERE ${scope} ORDER BY g.title, u.full_name`, id));
@@ -1228,22 +1321,30 @@ app.get('/api/conversations', auth(), needProfile, wrap(async (req, res) => {
 const canChat = (user, groupId, studentId) => {
   if (user.role === 'admin') return true;
   if (user.role === 'student')
-    return !!one('SELECT 1 FROM group_students WHERE group_id = ? AND user_id = ? AND user_id = ?', groupId, studentId, user.id);
+    return !!one(`SELECT 1 FROM group_students gs JOIN groups g ON g.id = gs.group_id
+                   WHERE gs.group_id = ? AND gs.user_id = ? AND gs.user_id = ? AND g.teacher_id IS NOT NULL`, groupId, studentId, user.id);
   return !!one(`SELECT 1 FROM groups g JOIN group_students gs ON gs.group_id = g.id
                  WHERE g.id = ? AND gs.user_id = ? AND g.teacher_id = ?`, groupId, studentId, user.id);
 };
 
 app.get('/api/messages', auth(), needProfile, wrap(async (req, res) => {
-  const { group_id, student_id } = req.query;
-  if (!canChat(req.user, group_id, student_id)) return fail(res, 403, 'Nemáte oprávnění.');
+  const gid = Number(req.query.group_id), sid = Number(req.query.student_id);
+  if (!gid || !sid || !canChat(req.user, gid, sid)) return fail(res, 403, 'Nemáte oprávnění.');
+  // student vidí celou korespondenci se svým lektorem (všechny jeho skupiny, kde je žák zapsán)
+  const gids = req.user.role === 'student'
+    ? all(`SELECT g2.id FROM groups g2 JOIN group_students s2 ON s2.group_id = g2.id AND s2.user_id = ?1
+            WHERE g2.teacher_id = (SELECT teacher_id FROM groups WHERE id = ?2)`, sid, gid).map((r) => r.id)
+    : [gid];
+  if (!gids.length) return res.json([]);
+  const ph = gids.map(() => '?').join(',');
   const rows = all(
     `SELECT m.id, m.sender_id, u.full_name, r.code AS sender_role, g.title AS group_title, m.body, m.created_at
        FROM messages m JOIN users u ON u.id = m.sender_id JOIN roles r ON r.id = u.role_id JOIN groups g ON g.id = m.group_id
-      WHERE m.group_id = ? AND m.student_id = ? ORDER BY m.created_at LIMIT 200`, group_id, student_id);
+      WHERE m.group_id IN (${ph}) AND m.student_id = ? ORDER BY m.created_at LIMIT 200`, ...gids, sid);
   // otevření konverzace = přečtení zpráv protistrany
   run(`UPDATE messages SET read_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        WHERE group_id = ? AND student_id = ? AND read_at IS NULL AND ${req.user.role === 'student' ? 'sender_id != student_id' : 'sender_id = student_id'}`,
-    group_id, student_id);
+        WHERE group_id IN (${ph}) AND student_id = ? AND read_at IS NULL
+          AND ${req.user.role === 'student' ? 'sender_id != student_id' : 'sender_id = student_id'}`, ...gids, sid);
   res.json(rows);
 }));
 
@@ -1271,8 +1372,43 @@ app.post('/api/messages/broadcast', auth('teacher', 'admin'), wrap(async (req, r
 
 /* ---------- Admin ---------- */
 app.get('/api/admin/users', auth('admin'), wrap(async (req, res) => {
-  res.json(all(`SELECT u.id, u.full_name, u.email, r.code AS role FROM users u
-                  JOIN roles r ON r.id = u.role_id ORDER BY u.created_at DESC`));
+  const users = all(`SELECT u.id, u.first_name, u.last_name, u.full_name, u.email, u.phone, r.code AS role
+                       FROM users u JOIN roles r ON r.id = u.role_id ORDER BY u.created_at DESC`);
+  // skupiny uživatele (žák = zapsané, učitel = vedené): obor, typ a město slouží ke kompaktnímu seskupení a vyhledávání
+  const links = all(
+    `SELECT gs.user_id AS user_id, g.id AS id, g.title AS title, s.title AS subject, g.kind AS kind, g.format AS format, ci.name AS city
+       FROM group_students gs JOIN groups g ON g.id = gs.group_id JOIN subjects s ON s.id = g.subject_id
+       LEFT JOIN cities ci ON ci.id = g.city_id
+     UNION ALL
+     SELECT g.teacher_id, g.id, g.title, s.title, g.kind, g.format, ci.name
+       FROM groups g JOIN subjects s ON s.id = g.subject_id LEFT JOIN cities ci ON ci.id = g.city_id
+      WHERE g.teacher_id IS NOT NULL`);
+  const by = new Map();
+  for (const l of links) {
+    if (!by.has(l.user_id)) by.set(l.user_id, []);
+    by.get(l.user_id).push({ id: l.id, title: l.title, subject: l.subject, kind: l.kind, format: l.format, city: l.city });
+  }
+  res.json(users.map((u) => ({ ...u, groups: by.get(u.id) || [] })));
+}));
+
+/* Smazání účtu žáka / učitele. Žák se odepíše ze všech skupin (cascade), učitel zůstane u skupin jako „bez lektora“.
+   Administrátory a vlastní účet mazat nelze. */
+app.delete('/api/admin/users/:id', auth('admin'), wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const u = one('SELECT u.id, u.role_id FROM users u WHERE u.id = ?', id);
+  if (!u) return fail(res, 404, 'Uživatel nenalezen.');
+  if (id === req.user.id) return fail(res, 400, 'Vlastní účet smazat nelze.');
+  if (u.role_id === 3) return fail(res, 400, 'Administrátora nelze smazat. Nejprve změňte jeho roli.');
+  const groups = one('SELECT COUNT(*) AS n FROM groups WHERE teacher_id = ?', id).n;
+  db.exec('BEGIN');
+  try {
+    run('DELETE FROM messages WHERE sender_id = ?', id);                          // zprávy odeslané uživatelem (FK bez cascade)
+    run('UPDATE materials SET uploaded_by = ? WHERE uploaded_by = ?', req.user.id, id);   // materiály kurzů zůstanou, autorem je admin
+    run('UPDATE schedule SET changed_by = NULL WHERE changed_by = ?', id);
+    run('DELETE FROM users WHERE id = ?', id);   // cascade: profil, zápisy do skupin, docházka, notifikace, platby; groups.teacher_id -> NULL
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true, groups_unassigned: groups });
 }));
 
 app.patch('/api/admin/users/:id/role', auth('admin'), wrap(async (req, res) => {

@@ -275,3 +275,7 @@ a.cab-item { text-decoration: none; }
 .pay-panel { padding: 22px 24px; }
 .pay-panel + .pay-panel { margin-top: 22px; }
 .pay-panel .table-wrap { margin-bottom: 4px; }
+
+/* ===== Uvnitř kabinetu se spodní navigační pruh záhlaví (Hlavní stránka / Obory / Rozvrh / Kontakty) nikdy nezobrazuje ===== */
+body.in-cabinet .top .menu { display: none !important; }
+.course-card[data-slug] { cursor: pointer; }
