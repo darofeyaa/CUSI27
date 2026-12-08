@@ -8,8 +8,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lora:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="style.css?v=4">
-<link rel="stylesheet" href="cabinet.css?v=4">
+<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="cabinet.css?v=7">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -85,7 +85,7 @@
       <ul class="stats" aria-label="SmartSchool v číslech">
         <li><strong>1 200+</strong><span>žáků</span></li>
         <li><strong>48</strong><span>lektorů</span></li>
-        <li><strong>5</strong><span>měst</span></li>
+        <li><strong id="stat-cities">6</strong><span id="stat-cities-label">měst</span></li>
         <li><strong>9 let</strong><span>zkušeností</span></li>
       </ul>
     </div>
@@ -227,7 +227,7 @@
         <button type="button" class="cab-burger" id="cab-burger" aria-controls="cab-side" aria-expanded="false" aria-label="Otevřít menu">
           <svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg>
         </button>
-        <h1 id="acc-title">Můj účet</h1>
+        <a href="#/home" class="cab-logo" data-home>SmartSchool</a>
         <div class="cab-bell-wrap" id="bell-wrap" hidden>
           <button type="button" class="cab-bell" id="bell" aria-haspopup="true" aria-expanded="false" aria-label="Oznámení">
             <svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>
@@ -235,7 +235,9 @@
           </button>
           <div class="notif-panel" id="notif-panel" role="region" aria-label="Oznámení" hidden></div>
         </div>
+        <a href="#/ucet/settings" class="cab-me" id="cab-me" aria-label="Můj profil"></a>
       </header>
+      <h1 id="acc-title" class="cab-h1">Můj účet</h1>
       <p class="form-msg" id="acc-msg" role="alert"></p>
       <section id="tab-body" aria-live="polite"></section>
     </div>
@@ -285,7 +287,7 @@
   </div>
 </footer>
 
-<script src="site.js?v=4"></script>
-<script src="cabinet.js?v=4"></script>
+<script src="site.js?v=7"></script>
+<script src="cabinet.js?v=7"></script>
 </body>
 </html>

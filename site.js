@@ -370,9 +370,19 @@ class Site {
 
     const [, me] = await Promise.all([this.model.load(), Api.me().catch(() => null)]);
     await this.loadCities();
+    this.renderStats();
     this.setUser(me);
     this.renderHome();
     this.render();
+  }
+
+  /* Počet měst na hlavní stránce = skutečný počet z API */
+  renderStats() {
+    const n = this.cities.length;
+    if (!n) return;
+    const num = $('stat-cities'), lab = $('stat-cities-label');
+    if (num) num.textContent = String(n);
+    if (lab) lab.textContent = n === 1 ? 'město' : n >= 2 && n <= 4 ? 'města' : 'měst';
   }
 
   bind() {

@@ -131,6 +131,122 @@ const layoutDay = (evs) => {
   return { items, n: Math.max(1, lanes.length) };
 };
 
+/* Minimální generátor QR kódu (byte režim, korekce M, verze 1–10 = až 213 bajtů) → pole řádků boolean */
+const makeQr = (text) => {
+  const bytes = [...new TextEncoder().encode(text)];
+  const ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26], BLK = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];
+  const raw = (v) => { let r = (16 * v + 128) * v + 64; if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; } return r; };
+  const cap = (v) => Math.floor(raw(v) / 8) - ECC[v] * BLK[v];
+  let ver = 1;
+  while (4 + (ver < 10 ? 8 : 16) + bytes.length * 8 > cap(ver) * 8) { if (++ver > 10) throw new Error('QR: text je příliš dlouhý'); }
+
+  // datové bity
+  const bits = [];
+  const put = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  put(4, 4); put(bytes.length, ver < 10 ? 8 : 16); bytes.forEach((b) => put(b, 8));
+  const capBits = cap(ver) * 8;
+  put(0, Math.min(4, capBits - bits.length));
+  while (bits.length % 8) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  for (let pad = 0xEC; data.length < cap(ver); pad ^= 0xEC ^ 0x11) data.push(pad);
+
+  // Reed–Solomon
+  const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+  const divisor = (deg) => { const r = new Array(deg).fill(0); r[deg - 1] = 1; let root = 1;
+    for (let i = 0; i < deg; i++) { for (let j = 0; j < deg; j++) { r[j] = mul(r[j], root); if (j + 1 < deg) r[j] ^= r[j + 1]; } root = mul(root, 2); } return r; };
+  const remainder = (d, div) => { const r = div.map(() => 0); for (const b of d) { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => { r[i] ^= mul(c, f); }); } return r; };
+  const nb = BLK[ver], eccLen = ECC[ver], rawCw = Math.floor(raw(ver) / 8);
+  const shortN = nb - (rawCw % nb), shortLen = Math.floor(rawCw / nb), div = divisor(eccLen), blocks = [];
+  for (let i = 0, k = 0; i < nb; i++) {
+    const len = shortLen - eccLen + (i < shortN ? 0 : 1);
+    const dat = data.slice(k, k + len); k += len;
+    const ecc = remainder(dat, div);
+    if (i < shortN) dat.push(0);
+    blocks.push(dat.concat(ecc));
+  }
+  const all = [];
+  for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - eccLen || j >= shortN) all.push(b[i]); });
+
+  // matice
+  const size = ver * 4 + 17;
+  const m = Array.from({ length: size }, () => new Array(size).fill(false));
+  const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setF = (x, y, d) => { m[y][x] = d; fn[y][x] = true; };
+  for (let i = 0; i < size; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+  const finder = (cx, cy) => { for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+    const x = cx + dx, y = cy + dy, d = Math.max(Math.abs(dx), Math.abs(dy));
+    if (x >= 0 && x < size && y >= 0 && y < size) setF(x, y, d !== 2 && d !== 4); } };
+  finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+  const na = ver === 1 ? 0 : Math.floor(ver / 7) + 2;
+  const pos = [];
+  if (na) { const step = Math.ceil((ver * 4 + 4) / (na * 2 - 2)) * 2; pos.push(6); for (let p = size - 7; pos.length < na; p -= step) pos.splice(1, 0, p); }
+  pos.forEach((px, i) => pos.forEach((py, j) => {
+    if ((i === 0 && j === 0) || (i === 0 && j === na - 1) || (i === na - 1 && j === 0)) return;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) setF(px + dx, py + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+  }));
+  const fmt = (mask) => {
+    let rem = mask; for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const b = ((mask << 10) | rem) ^ 0x5412, bit = (i) => ((b >>> i) & 1) !== 0;
+    for (let i = 0; i <= 5; i++) setF(8, i, bit(i));
+    setF(8, 7, bit(6)); setF(8, 8, bit(7)); setF(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) setF(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) setF(size - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) setF(8, size - 15 + i, bit(i));
+    setF(8, size - 8, true);
+  };
+  fmt(0);
+  if (ver >= 7) {
+    let rem = ver; for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+    const b = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) !== 0, a = size - 11 + (i % 3), c = Math.floor(i / 3); setF(a, c, d); setF(c, a, d); }
+  }
+  // data
+  let k = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) for (let j = 0; j < 2; j++) {
+      const x = right - j, y = ((right + 1) & 2) === 0 ? size - 1 - vert : vert;
+      if (!fn[y][x] && k < all.length * 8) { m[y][x] = ((all[k >>> 3] >>> (7 - (k & 7))) & 1) !== 0; k++; }
+    }
+  }
+  const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => ((x * y) % 2) + ((x * y) % 3) === 0,
+    (x, y) => (((x * y) % 2) + ((x * y) % 3)) % 2 === 0, (x, y) => (((x + y) % 2) + ((x * y) % 3)) % 2 === 0];
+  const apply = (mask) => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && MASKS[mask](x, y)) m[y][x] = !m[y][x]; };
+  const penalty = () => {
+    let p = 0, dark = 0;
+    for (let y = 0; y < size; y++) for (const horiz of [true, false]) {
+      let run = 1;
+      for (let i = 1; i < size; i++) {
+        const a = horiz ? m[y][i] : m[i][y], b = horiz ? m[y][i - 1] : m[i - 1][y];
+        if (a === b) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1;
+      }
+    }
+    for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++) if (m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) p += 3;
+    m.forEach((r) => r.forEach((v) => { if (v) dark++; }));
+    return p + Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;
+  };
+  let best = 0, bestP = Infinity;
+  for (let mask = 0; mask < 8; mask++) { apply(mask); fmt(mask); const p = penalty(); if (p < bestP) { bestP = p; best = mask; } apply(mask); }
+  apply(best); fmt(best);
+  return m;
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PAY_LABELS = { stripe: 'Online (Stripe)', qr: 'Bankovní převod (QR)', gpay: 'Google Pay', apple: 'Apple Pay', card: 'Platební karta', test: 'Test' };
+const asciiUp = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9 .,-]/g, ' ').replace(/\s+/g, ' ').toUpperCase().trim();
+const qrSvg = (text) => {
+  const m = makeQr(text), n = m.length, q = 4;
+  let d = '';
+  m.forEach((row, y) => row.forEach((v, x) => { if (v) d += `M${x + q} ${y + q}h1v1h-1z`; }));
+  return `<svg class="co-qr" viewBox="0 0 ${n + 2 * q} ${n + 2 * q}" role="img" aria-label="QR kód pro platbu" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+};
+
+const MAT_KINDS = { homework: 'Domácí úkoly', pdf: 'Prezentace a PDF', video: 'Videa', link: 'Odkazy' };
+const MAT_ICONS = { homework: 'book', pdf: 'file', video: 'youtube', link: 'globe' };
+const ATT_LABELS = { present: ['free', 'Přítomen'], excused: ['few', 'Omluven'], absent: ['full', 'Nepřítomen'] };
+
 const http = async (url, opts = {}) => {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
@@ -163,7 +279,13 @@ const API = {
   schedule: (from, to) => http(`/api/schedule${from ? `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` : ''}`),
   leave: (id) => http(`/api/groups/${id}/join`, { method: 'DELETE' }),
   payments: () => http('/api/student/payments'),
-  pay: (body) => http('/api/student/payments/pay', { method: 'POST', body }),
+  checkoutSession: (id, body) => http(`/api/payments/${id}/create-checkout-session`, { method: 'POST', body: body || {} }),
+  verifyStripe: (id, sessionId) => http(`/api/payments/${id}/verify-stripe`, { method: 'POST', body: { sessionId } }),
+  bankTransfer: (id, body) => http(`/api/payments/${id}/bank-transfer`, { method: 'POST', body: body || {} }),
+  confirmTransfer: (id, body) => http(`/api/payments/${id}/confirm-transfer`, { method: 'POST', body: body || {} }),
+  adminPayments: () => http('/api/admin/payments'),
+  approvePay: (id) => http(`/api/admin/payments/${id}/approve`, { method: 'POST' }),
+  rejectPay: (id) => http(`/api/admin/payments/${id}/reject`, { method: 'POST' }),
   moveLesson: (id, body) => http(`/api/schedule/${id}`, { method: 'PATCH', body }),
   materials: () => http('/api/materials'),
   conversations: () => http('/api/conversations'),
@@ -186,7 +308,9 @@ const API = {
   saveGroup: (id, body) => http(`/api/admin/groups/${id}`, { method: 'PATCH', body }),
   addLesson: (body) => http('/api/admin/schedule', { method: 'POST', body }),
   addExtraLesson: (body) => http('/api/teacher/schedule', { method: 'POST', body }),
-  delUser: (id) => http(`/api/admin/users/${id}`, { method: 'DELETE' })
+  delUser: (id) => http(`/api/admin/users/${id}`, { method: 'DELETE' }),
+  excuse: (id, body) => http(`/api/student/lessons/${id}/excuse`, { method: 'POST', body: body || {} }),
+  unexcuse: (id) => http(`/api/student/lessons/${id}/excuse`, { method: 'DELETE' })
 };
 
 const MENU = {
@@ -201,7 +325,7 @@ const MENU = {
   ],
   admin: [
     ['Uživatelé a nabídka', [['users', 'user', 'Správa uživatelů'], ['catalog', 'book', 'Správa oborů a skupin']]],
-    ['Provoz', [['schedule', 'calendar', 'Celkový rozvrh'], ['materials', 'file', 'Všechny materiály'], ['chat', 'chat', 'Systémový chat']]]
+    ['Provoz', [['schedule', 'calendar', 'Celkový rozvrh'], ['materials', 'file', 'Všechny materiály'], ['payadmin', 'card', 'Platby k ověření'], ['chat', 'chat', 'Systémový chat']]]
   ]
 };
 
@@ -383,7 +507,34 @@ class Account {
 
     await this.initDev();
     try { this.setUser(await API.me()); } catch { this.setUser(null); }
+    const ret = this.stripeReturnParams();
     this.route();
+    if (ret && this.user) await this.finishStripe(ret);
+  }
+
+  /* Návrat ze Stripe Checkout: ?stripe_session=cs_… (úspěch) nebo ?stripe_cancel=… (zrušeno) */
+  stripeReturnParams() {
+    const q = new URLSearchParams(location.search);
+    const sid = q.get('stripe_session'), pid = Number(q.get('pay')), cancelled = q.has('stripe_cancel');
+    if (!sid && !cancelled) return null;
+    history.replaceState(null, '', `${location.pathname}#/ucet/payments`);
+    return { sid, pid, cancelled };
+  }
+
+  async finishStripe({ sid, pid, cancelled }) {
+    const ok = [{ id: 'ok', label: 'Zavřít', cls: 'btn fill primary' }];
+    if (cancelled) {
+      await this.dialog({ title: 'Platba zrušena', big: true, html: '<p>Platba byla zrušena, nic se nestrhlo. Můžete to zkusit znovu.</p>', actions: ok });
+      return;
+    }
+    let r;
+    try { r = await API.verifyStripe(pid, sid); }
+    catch (er) { await this.dialog({ title: 'Platbu se nepodařilo ověřit', big: true, html: `<p class="dlg-warn">${esc(er.message)}</p>`, actions: ok }); return; }
+    await this.open('payments');
+    this.notifier?.refresh();
+    await this.dialog(r.paid
+      ? { title: 'Platba proběhla úspěšně', big: true, html: '<p>Děkujeme! Stripe potvrdil platbu a doklady mají stav „Zaplaceno“.</p>', actions: ok }
+      : { title: 'Platba zatím není dokončena', big: true, html: '<p>Stripe zatím platbu nepotvrdil. Stav se aktualizuje automaticky, zkuste stránku za chvíli obnovit.</p>', actions: ok });
   }
 
   /* ---------- TEST ROLE (jen když server běží v dev režimu) ----------
@@ -391,33 +542,45 @@ class Account {
   async initDev() {
     const host = $('dev-role');
     if (!host) return;
+    // druhé umístění v liště kabinetu: na mobilu je horní lišta webu v kabinetu schovaná, TEST ROLE tedy bydlí tady
+    let cabHost = $('dev-role-cab');
+    if (!cabHost) {
+      cabHost = document.createElement('div');
+      cabHost.className = 'dev-role dev-role-cab';
+      cabHost.id = 'dev-role-cab';
+      cabHost.hidden = true;
+      const bell = $('bell-wrap');
+      bell?.parentNode.insertBefore(cabHost, bell);
+    }
     try { this.dev = (await http('/api/dev/status')).dev; } catch { this.dev = false; }
-    if (!this.dev) { host.hidden = true; return; }
-    host.hidden = false;
-    host.innerHTML = `<label>TEST ROLE
-      <select id="dev-role-select" aria-label="Test role">
+    if (!this.dev) { host.hidden = true; cabHost.hidden = true; return; }
+    const markup = `<label>TEST ROLE
+      <select class="dev-role-select" aria-label="Test role">
         <option value="">— vyberte —</option>
         <option value="student">Žák (Petr Svoboda)</option>
         <option value="teacher">Učitel (Jan Novák)</option>
         <option value="admin">Administrátor</option>
       </select></label>`;
-    $('dev-role-select').addEventListener('change', async (e) => {
-      if (!e.target.value) return;
-      try {
-        await API.switchRole(e.target.value);
-        clearInterval(this.pollTimer);
-        this.tab = null; this.scope = null;
-        this.setUser(await API.me());
-        this.go('#/ucet');
-      } catch (er) { this.err(er.message); this.syncDev(); }
-    });
+    for (const h of [host, cabHost]) {
+      h.hidden = false;
+      h.innerHTML = markup;
+      h.querySelector('select').addEventListener('change', async (e) => {
+        if (!e.target.value) return;
+        try {
+          await API.switchRole(e.target.value);
+          clearInterval(this.pollTimer);
+          this.tab = null; this.scope = null;
+          this.setUser(await API.me());
+          this.go('#/ucet');
+        } catch (er) { this.err(er.message); this.syncDev(); }
+      });
+    }
     this.syncDev();
   }
 
   syncDev() {
-    const sel = $('dev-role-select');
-    if (!sel) return;
-    sel.value = this.user?.is_test ? this.user.role : '';
+    const value = this.user?.is_test ? this.user.role : '';
+    document.querySelectorAll('.dev-role-select').forEach((sel) => { sel.value = value; });
   }
 
   /* Přechod na hash; stejný hash hashchange nevyvolá, proto route() voláme ručně */
@@ -446,7 +609,8 @@ class Account {
     if (this.user && /^#?\/?$/.test(location.hash)) history.replaceState(null, '', '#/ucet');
     // uvnitř kabinetu se veřejné menu (Hlavní stránka / Obory / Rozvrh / Kontakty) nezobrazuje; domů vede ikona Domů
     const inCab = !!this.user && location.hash.startsWith('#/ucet');
-    document.body.classList.toggle('in-cabinet', inCab);          // CSS: body.in-cabinet .top .menu { display: none !important }
+    document.body.classList.toggle('in-cabinet', inCab);
+    document.body.classList.toggle('cab-locked', inCab && this.locked);          // CSS: body.in-cabinet .top .menu { display: none !important }
     const pubMenu = $('main-menu');
     if (pubMenu) pubMenu.hidden = inCab;
     const m = location.hash.match(/^#\/ucet(?:\/(\w+))?$/);
@@ -667,6 +831,7 @@ class Account {
       ? `<img src="${esc(user.avatar_url)}" alt="" referrerpolicy="no-referrer">`
       : esc((user.full_name || user.email || user.phone || '?').trim().charAt(0).toUpperCase());
     if ($('cab-name')) $('cab-name').textContent = user.full_name || user.email || user.phone || '';
+    const meBtn = $('cab-me'); if (meBtn) meBtn.innerHTML = $('cab-avatar')?.innerHTML || '';
     this.view?.querySelector('.cab')?.classList.toggle('locked', this.locked);
     if (user.city_id && !lsGet('ss_city')) {
       const sel = $('city'); const c = this.cities.find((x) => x.id === user.city_id);
@@ -751,6 +916,19 @@ class Account {
     });
   }
 
+  /* Jednotné potvrzovací okno (náhrada nativního confirm()). Vrací true / false. */
+  async confirmDlg({ title, text = '', html = '', yes = 'Potvrdit', no = 'Zrušit', danger = true }) {
+    const r = await this.dialog({
+      title, big: true,
+      html: html || (danger ? `<p class="dlg-warn">${esc(text)}</p>` : `<p>${esc(text)}</p>`),
+      actions: [
+        { id: 'yes', label: yes, cls: danger ? 'btn-sm danger' : 'btn fill primary' },
+        { id: 'no', label: no, cls: danger ? 'btn fill primary' : 'btn-sm ghost' }
+      ]
+    });
+    return r === 'yes';
+  }
+
   async logout() {
     try { await API.logout(); } catch { /* i při chybě sítě odhlásíme lokálně */ }
     clearInterval(this.pollTimer);
@@ -790,7 +968,7 @@ class Account {
         <button class="btn fill" type="submit">Přidat lekci</button></div></form></details>`
         : '<p class="hint">Nemáte přiřazenou žádnou skupinu, lekce zatím nelze přidávat.</p>');
     }
-    this.body.innerHTML = `${head}<div class="cal" id="cal"></div>`;
+    this.body.innerHTML = `${role === 'student' ? '<div id="next-lesson-host"></div>' : ''}${head}<div class="cal" id="cal"></div>`;
     this.bind('lesson-form', async (f, form) => {
       if (!f.starts_at || !f.ends_at) throw new Error('Vyplňte začátek a konec lekce.');
       const body = { group_id: Number(f.group_id), starts_at: new Date(f.starts_at).toISOString(), ends_at: new Date(f.ends_at).toISOString(),
@@ -801,6 +979,18 @@ class Account {
       this.ok(role === 'teacher' ? `Mimořádná lekce byla přidána${r.notified ? `, upozorněno žáků: ${r.notified}` : ''}.` : 'Lekce byla přidána.');
     });
     this.body.onclick = async (e) => {
+      const more = e.target.closest('[data-nl-more]');
+      if (more) {
+        const panel = $('nl-more');
+        const open = !panel.classList.contains('open');
+        panel.classList.toggle('open', open);
+        more.setAttribute('aria-expanded', String(open));
+        return;
+      }
+      const ex = e.target.closest('[data-excuse]');
+      const unex = e.target.closest('[data-unexcuse]');
+      if (ex) return this.excuseLesson(Number(ex.dataset.excuse)).catch((er) => this.err(er.message));
+      if (unex) return this.unexcuseLesson(Number(unex.dataset.unexcuse)).catch((er) => this.err(er.message));
       const c = this.cal;
       const nav = e.target.closest('[data-cal-nav]');
       const view = e.target.closest('[data-cal-view]');
@@ -817,7 +1007,112 @@ class Account {
       else return;
       try { await this.drawCalendar(); } catch (er) { this.err(er.message); }
     };
+    if (role === 'student') this.drawNextLesson();      // karta se dočte souběžně s kalendářem
     await this.drawCalendar();
+  }
+
+  /* ---------- Akcentní karta „Nejbližší lekce“: klidný štítek místo odpočtu, další dnešní lekce v rozbalovací části ---------- */
+  async drawNextLesson() {
+    const host = $('next-lesson-host');
+    if (!host) return;
+    const now = Date.now();
+    let list;
+    try { list = await API.schedule(new Date(now - 3 * 36e5).toISOString(), new Date(now + 90 * 864e5).toISOString()); } catch { return; }
+    const ev = list.find((e) => new Date(e.ends_at) > now) || null;
+    const h = $('next-lesson-host');
+    if (!h) return;                                           // mezitím se přepnula záložka
+    this.nextEv = ev;
+    this.nextRest = ev ? list.filter((e) => e.id !== ev.id && new Date(e.ends_at) > now && dayKey(e.starts_at) === dayKey(ev.starts_at)) : [];
+    h.innerHTML = ev ? this.nextLessonHtml(ev)
+      : '<section class="nl-card nl-empty"><div><small class="nl-kicker">Nejbližší lekce</small><h2>Žádné nadcházející lekce</h2><p class="nl-meta">Jakmile bude v rozvrhu nová lekce, uvidíte ji tady.</p></div></section>';
+    if (ev) this.startCountdown();
+  }
+
+  /* „Dnes v 21:30“ / „Za 45 min“ / „Zítra v 08:00“ / datum */
+  whenLabel(ev) {
+    const now = new Date(), s = new Date(ev.starts_at), e = new Date(ev.ends_at);
+    if (now >= s && now < e) return { txt: 'Právě probíhá', live: true };
+    const min = Math.max(1, Math.round((s - now) / 60000));
+    if (min < 180) return { txt: min < 60 ? `Za ${min} min` : `Za ${Math.floor(min / 60)} h ${min % 60} min` };
+    if (dayKey(s) === dayKey(now)) return { txt: `Dnes v ${hm(s)}` };
+    if (dayKey(s) === dayKey(addDays(now, 1))) return { txt: `Zítra v ${hm(s)}` };
+    return { txt: `${new Intl.DateTimeFormat('cs-CZ', { weekday: 'short', day: 'numeric', month: 'numeric' }).format(s)} v ${hm(s)}` };
+  }
+
+  placeShort(ev) {
+    return ev.format === 'online' || ev.online_url ? `${icon('globe')}Online` : `${icon('pin')}${ev.room ? `Učebna ${esc(ev.room)}` : 'Učebna bude upřesněna'}${ev.city_name ? `, ${esc(ev.city_name)}` : ''}`;
+  }
+
+  nextLessonHtml(ev) {
+    const started = new Date(ev.starts_at) <= new Date();
+    const excused = ev.my_status === 'excused';
+    const online = ev.online_url && isHttpUrl(ev.online_url);
+    const join = online ? `<a class="btn join-btn" href="${esc(ev.online_url)}" target="_blank" rel="noopener">Připojit se do online třídy</a>` : '';
+    let excuse = '';
+    if (!started) excuse = excused
+      ? `<span class="joined-plate" role="status">Omluveno předem</span><button type="button" class="btn-sm ghost" data-unexcuse="${ev.id}">Zrušit omluvu</button>`
+      : `<button type="button" class="btn-sm ghost" data-excuse="${ev.id}">Omluvit se z lekce</button>`;
+    const w = this.whenLabel(ev);
+    const rest = this.nextRest || [];
+    const today = dayKey(ev.starts_at) === dayKey(new Date());
+    const lekce = (n) => (n >= 5 ? 'lekcí' : 'lekce');
+    const moreBtn = rest.length ? `<button type="button" class="nl-more-btn" data-nl-more aria-expanded="false" aria-controls="nl-more">+ další ${rest.length} ${lekce(rest.length)} ${today ? 'dnes' : 'ten den'}<span aria-hidden="true"> ▾</span></button>` : '';
+    const morePanel = rest.length ? `<div class="nl-more" id="nl-more"><div><ul class="nl-list">${rest.map((r) => `<li>
+        <strong>${hm(r.starts_at)}–${hm(r.ends_at)}</strong><span class="nl-li-name">${esc(r.subject)} – ${esc(r.group_title)}</span>
+        <span class="nl-li-place">${this.placeShort(r)}</span>${r.online_url && isHttpUrl(r.online_url) ? `<a class="nl-li-join" href="${esc(r.online_url)}" target="_blank" rel="noopener">Připojit se</a>` : ''}</li>`).join('')}</ul></div></div>` : '';
+    return `<section class="nl-card" data-start="${esc(ev.starts_at)}" data-end="${esc(ev.ends_at)}">
+      <div class="nl-main">
+        <small class="nl-kicker">Nejbližší lekce</small>
+        <h2>${esc(ev.subject)} – ${esc(ev.group_title)}</h2>
+        <p class="nl-meta"><span>${icon('calendar')}${esc(slotText(ev.starts_at, ev.ends_at))}</span>
+          <span>${icon('user')}${esc(ev.teacher_name || 'Lektor bude upřesněn')}</span><span>${this.placeShort(ev)}</span></p>
+      </div>
+      <div class="nl-side"><span class="nl-when${w.live ? ' live' : ''}" id="nl-count">${w.txt}</span>${moreBtn}<div class="nl-actions">${join}${excuse}</div></div>
+      ${morePanel}
+    </section>`;
+  }
+
+  /* Štítek se jen jednou za půl minuty přepočítá (žádné tikání sekund) */
+  startCountdown() {
+    clearInterval(this.pollTimer);
+    const card = $('nl-count')?.closest('[data-start]');
+    if (!card) return;
+    const ev = { starts_at: card.dataset.start, ends_at: card.dataset.end };
+    const tick = () => {
+      const el = $('nl-count');
+      if (!el) return clearInterval(this.pollTimer);
+      if (Date.now() >= +new Date(ev.ends_at)) { clearInterval(this.pollTimer); this.drawNextLesson(); return; }
+      const w = this.whenLabel(ev);
+      el.textContent = w.txt;
+      el.classList.toggle('live', !!w.live);
+    };
+    this.pollTimer = setInterval(tick, 30000);
+  }
+
+  async excuseLesson(id) {
+    const ev = this.nextEv?.id === id ? this.nextEv : this.calEvents?.get(String(id));
+    if (!ev) return;
+    const r = await this.dialog({
+      title: 'Omluvit se z lekce', big: true,
+      html: `<p class="dlg-sub">${esc(ev.subject)} – ${esc(ev.group_title)}</p>
+        <p>${esc(slotText(ev.starts_at, ev.ends_at))}</p>
+        <p class="hint">Lektor${ev.teacher_name ? ` ${esc(ev.teacher_name)}` : ''} dostane upozornění a v docházce se lekce označí jako omluvená.</p>
+        <label>Důvod (nepovinné)<input id="excuse-reason" maxlength="200" autocomplete="off"></label>`,
+      actions: [{ id: 'yes', label: 'Odeslat omluvu', cls: 'btn fill primary' }, { id: 'no', label: 'Zpět' }]
+    });
+    if (r !== 'yes') return;
+    const reason = $('excuse-reason')?.value.trim() || '';
+    await API.excuse(id, { reason });
+    this.ok('Omluva byla odeslána, lektor byl upozorněn.');
+    await Promise.all([this.drawNextLesson(), this.drawCalendar()]);
+  }
+
+  async unexcuseLesson(id) {
+    const ok = await this.confirmDlg({ title: 'Zrušit omluvu', text: 'Opravdu chcete omluvu z této lekce zrušit? Lektor dostane upozornění.', yes: 'Ano, zrušit omluvu', no: 'Ponechat', danger: false });
+    if (!ok) return;
+    await API.unexcuse(id);
+    this.ok('Omluva byla zrušena.');
+    await Promise.all([this.drawNextLesson(), this.drawCalendar()]);
   }
 
   async drawCalendar() {
@@ -915,9 +1210,10 @@ class Account {
         <dt>Termín</dt><dd>${esc(slotText(ev.starts_at, ev.ends_at))}</dd>
         <dt>Místo</dt><dd>${place}</dd>
         <dt>Lektor</dt><dd>${esc(ev.teacher_name || 'bude upřesněn')}</dd>
-        <dt>Formát</dt><dd>${ev.format === 'online' ? 'Online' : 'Prezenčně'} · ${ev.kind === 'solo' ? '1-na-1' : 'Skupina'}</dd>${ev.is_extra ? '<dt>Typ</dt><dd>Mimořádná lekce</dd>' : ''}</dl>${edit}`,
-      actions: [...(canEdit && !locked ? [{ id: 'save', label: 'Přesunout lekci', cls: 'btn fill primary' }] : []), { id: 'close', label: 'Zavřít' }]
+        <dt>Formát</dt><dd>${ev.format === 'online' ? 'Online' : 'Prezenčně'} · ${ev.kind === 'solo' ? '1-na-1' : 'Skupina'}</dd>${ev.is_extra ? '<dt>Typ</dt><dd>Mimořádná lekce</dd>' : ''}${ev.my_status === 'excused' ? '<dt>Docházka</dt><dd>Omluveno předem</dd>' : ''}</dl>${edit}`,
+      actions: [...(canEdit && !locked ? [{ id: 'save', label: 'Přesunout lekci', cls: 'btn fill primary' }] : []), ...(role === 'student' && new Date(ev.starts_at) > new Date() && ev.my_status !== 'excused' ? [{ id: 'excuse', label: 'Omluvit se z lekce', cls: 'btn-sm' }] : []), { id: 'close', label: 'Zavřít' }]
     });
+    if (r === 'excuse') return this.excuseLesson(ev.id).catch((er) => this.err(er.message));
     if (r !== 'save') return;
 
     const val = $('ev-start')?.value;
@@ -964,39 +1260,158 @@ class Account {
   /* ---------- Platby (testovací režim) ---------- */
   async show_payments() {
     const p = await API.payments();
+    this.payDue = p.due;
     const month = new Intl.DateTimeFormat('cs-CZ', { month: 'long', year: 'numeric' });
     const per = (x) => month.format(new Date(`${x}-01T12:00:00`));
-    const st = (s) => s === 'paid' ? '<span class="badge free">Zaplaceno</span>' : '<span class="badge few">Ke zaplacení</span>';
+    const st = (s) => s === 'paid' ? '<span class="badge free">Zaplaceno</span>'
+      : s === 'pending' ? '<span class="badge soon">Čeká na ověření</span>' : '<span class="badge few">Ke zaplacení</span>';
     const due = p.due.length ? `
       <div class="table-wrap"><table class="tbl"><thead><tr><th>Doklad</th><th>Kurz</th><th>Období</th><th>Částka</th><th>Stav</th><th></th></tr></thead><tbody>
       ${p.due.map((r) => `<tr><td>${esc(r.invoice)}</td><td>${esc(r.title)}</td><td>${esc(per(r.period))}</td><td>${czk.format(r.amount)} Kč</td><td>${st(r.status)}</td>
         <td><button type="button" class="btn-sm ghost" data-pay-one="${r.id}">Zaplatit</button></td></tr>`).join('')}
       </tbody></table></div>
       <div class="pay-total"><strong>Celkem k úhradě: ${czk.format(p.total_due)} Kč</strong>
-        <button type="button" class="btn fill" data-pay>Zaplatit (test)</button></div>
-      <p class="hint">Testovací režim: platba se pouze simuluje, žádné peníze se nestrhávají.</p>`
-      : '<p class="empty">Žádné doklady k úhradě. Všechny aktivní kurzy jsou zaplacené.</p>';
-    const hist = p.history.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>Datum platby</th><th>Doklad</th><th>Kurz</th><th>Období</th><th>Částka</th><th>Stav</th></tr></thead><tbody>
-      ${p.history.map((r) => `<tr><td>${fmtDate(sqlDate(r.paid_at))}</td><td>${esc(r.invoice)}</td><td>${esc(r.title)}</td><td>${esc(per(r.period))}</td><td>${czk.format(r.amount)} Kč</td><td>${st(r.status)}</td></tr>`).join('')}
+        <button type="button" class="btn fill" data-pay>Zaplatit vše</button></div>`
+      : '<p class="empty">Žádné doklady k úhradě. Všechny aktivní kurzy jsou zaplacené nebo čekají na ověření.</p>';
+    const pend = p.pending.length ? `<div class="panel pay-panel"><h2>Čeká na ověření</h2>
+      <p class="hint">Odeslaný převod potvrdí administrátor po připsání platby na účet.</p>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>Doklad</th><th>Kurz</th><th>Období</th><th>Částka</th><th>Var. symbol</th><th>Stav</th></tr></thead><tbody>
+      ${p.pending.map((r) => `<tr><td>${esc(r.invoice)}</td><td>${esc(r.title)}</td><td>${esc(per(r.period))}</td><td>${czk.format(r.amount)} Kč</td><td>${esc(r.vs || '')}</td><td>${st(r.status)}</td></tr>`).join('')}
+      </tbody></table></div></div>` : '';
+    const hist = p.history.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>Datum platby</th><th>Doklad</th><th>Kurz</th><th>Období</th><th>Částka</th><th>Způsob</th><th>Stav</th></tr></thead><tbody>
+      ${p.history.map((r) => `<tr><td>${fmtDate(sqlDate(r.paid_at))}</td><td>${esc(r.invoice)}</td><td>${esc(r.title)}</td><td>${esc(per(r.period))}</td><td>${czk.format(r.amount)} Kč</td><td>${esc(PAY_LABELS[r.method] || '—')}</td><td>${st(r.status)}</td></tr>`).join('')}
       </tbody></table></div>` : '<p class="hint">Zatím žádné transakce.</p>';
     this.body.innerHTML = `
       <div class="panel pay-panel"><h2>Faktura k úhradě – ${esc(per(p.period))}</h2>${due}</div>
+      ${pend}
       <div class="panel pay-panel"><h2>Historie transakcí</h2>${hist}</div>`;
-    this.body.onclick = async (e) => {
+    this.body.onclick = (e) => {
       const one = e.target.closest('[data-pay-one]');
-      const all = e.target.closest('[data-pay]');
-      if (!one && !all) return;
-      (one || all).disabled = true;
+      if (one) return this.openCheckout([Number(one.dataset.payOne)]);
+      if (e.target.closest('[data-pay]')) return this.openCheckout(null);
+    };
+  }
+
+  /* Okno platby: Online platba (Stripe Checkout: Google Pay, Apple Pay, karta) nebo bankovní převod s QR kódem (SPAYD) */
+  async openCheckout(ids) {
+    const rows = (this.payDue || []).filter((r) => !ids || ids.includes(r.id));
+    if (!rows.length) return;
+    const total = rows.reduce((sum, r) => sum + r.amount, 0);
+    const money = `${czk.format(total)} Kč`;
+    const primary = rows[0].id, idList = rows.map((r) => r.id);
+    const month = new Intl.DateTimeFormat('cs-CZ', { month: 'long', year: 'numeric' });
+    const per = (x) => month.format(new Date(`${x}-01T12:00:00`));
+    const stt = { method: 'online', busy: false, bank: null, bankErr: '' };
+    let outcome = '';
+
+    const panelHtml = () => {
+      if (stt.method === 'online') return `<p class="co-note">Budete přesměrováni na zabezpečenou platební stránku Stripe. Zaplatit můžete kartou, přes Google Pay nebo Apple Pay (podle vašeho zařízení a prohlížeče).</p>
+        <button type="button" class="co-pay" data-go-stripe aria-label="Zaplatit ${money} online"><span class="co-gp">Zaplatit online</span><em>${money}</em></button>`;
+      if (!stt.bank) return stt.bankErr
+        ? '<p class="co-note">QR kód se nepodařilo načíst.</p>'
+        : '<div class="co-proc" role="status"><span class="co-spin" aria-hidden="true"></span><p>Připravuji QR kód…</p></div>';
+      const b = stt.bank;
+      let qr;
+      try { qr = qrSvg(b.spayd); } catch { qr = '<p class="hint">QR kód se nepodařilo vytvořit, použijte údaje k převodu.</p>'; }
+      return `<div class="co-qr-wrap"><div class="co-qr-box">${qr}</div>
+        <dl class="co-bank"><dt>Příjemce</dt><dd>${esc(b.holder)}</dd><dt>Číslo účtu</dt><dd>${esc(b.account)}</dd>
+          <dt>IBAN</dt><dd>${esc(String(b.iban).replace(/(.{4})/g, '$1 ').trim())}</dd><dt>Variabilní symbol</dt><dd>${esc(b.vs)}</dd><dt>Částka</dt><dd>${czk.format(b.amount)} Kč</dd></dl></div>
+        ${b.demo ? '<p class="co-note warn">Demo účet: skutečné údaje nastavte v .env (PAY_IBAN, PAY_ACCOUNT, PAY_HOLDER).</p>' : ''}
+        <p class="co-note">Naskenujte QR kód v bankovní aplikaci (standard QR platba) nebo zadejte údaje ručně. Po odeslání převodu potvrďte tlačítkem níže, platba pak čeká na ověření administrátorem.</p>
+        <button type="button" class="btn fill co-submit" data-confirm-transfer>Potvrdit odeslání platby</button>`;
+    };
+    const bodyHtml = () => `
+      <div class="co-sum"><ul class="co-lines">${rows.map((r) => `<li><span>${esc(r.title)}<small>${esc(per(r.period))}</small></span><strong>${czk.format(r.amount)} Kč</strong></li>`).join('')}</ul>
+        <div class="co-total"><span>Celkem k úhradě</span><strong>${money}</strong></div></div>
+      <div class="co-methods" role="radiogroup" aria-label="Způsob platby">
+        ${[['online', 'Online platba', 'Google Pay, Apple Pay, karta'], ['qr', 'Bankovní převod', 'QR platba (SPAYD)']].map(([v, t, sub]) =>
+          `<button type="button" class="co-m${v === stt.method ? ' on' : ''}" data-method="${v}" role="radio" aria-checked="${v === stt.method}"><strong>${t}</strong><small>${sub}</small></button>`).join('')}
+      </div>
+      <div class="co-panel" id="co-panel">${panelHtml()}</div>
+      <p class="form-msg" id="co-msg" role="alert"></p>`;
+
+    const dlg = this.dialog({ title: 'Platba', html: '<div class="co" id="co-body"></div>', actions: [{ id: 'cancel', label: 'Zrušit' }] });
+    const box = $('app-dialog-box');
+    const render = () => { $('co-body').innerHTML = bodyHtml(); };
+    const setMsg = (t) => { const m = $('co-msg'); if (m) m.textContent = t; };
+    const busy = (text) => {
+      stt.busy = true; box.classList.add('co-busy');
+      $('co-body').innerHTML = `<div class="co-proc" role="status"><span class="co-spin" aria-hidden="true"></span><strong>${text}</strong><p>Prosím nezavírejte okno.</p></div>`;
+    };
+    const idle = (msg) => { stt.busy = false; box.classList.remove('co-busy'); render(); setMsg(msg); };
+    render();
+
+    const loadBank = async () => {
+      try { stt.bank = await API.bankTransfer(primary, { ids: idList }); } catch (er) { stt.bankErr = er.message; }
+      if (stt.method === 'qr' && !stt.busy && $('co-panel')) { render(); if (stt.bankErr) setMsg(stt.bankErr); }
+    };
+
+    box.onclick = async (e) => {
+      if (stt.busy) return;
+      const mt = e.target.closest('[data-method]');
+      if (mt) {
+        stt.method = mt.dataset.method;
+        render();
+        if (stt.method === 'qr' && !stt.bank && !stt.bankErr) loadBank();
+        return;
+      }
+      if (e.target.closest('[data-go-stripe]')) {
+        busy('Přesměrování na platební stránku Stripe…');
+        try { const r = await API.checkoutSession(primary, { ids: idList }); location.href = r.url; }
+        catch (er) { idle(er.message); }
+        return;
+      }
+      if (e.target.closest('[data-confirm-transfer]')) {
+        busy('Odesílám potvrzení platby…');
+        try {
+          await API.confirmTransfer(primary, { ids: idList });
+          outcome = 'pending';
+          $('co-body').innerHTML = `<div class="co-done" role="status"><svg class="co-check" viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="24"/><path d="M15 27l8 8 14-16"/></svg>
+            <h3>Potvrzení odesláno</h3><p>Platba ${money} čeká na ověření administrátorem.</p>
+            <p class="hint">Jakmile převod ověříme, stav dokladů se změní na „Zaplaceno“ a dostanete oznámení.</p></div>`;
+          $('dlg-title').textContent = 'Děkujeme';
+          box.classList.remove('co-busy'); stt.busy = false;
+          const act = box.querySelector('.dlg-actions');
+          act.innerHTML = '<button type="button" class="btn fill primary" data-dlg="ok">Zavřít</button>';
+          act.querySelector('button').focus();
+        } catch (er) { idle(er.message); }
+      }
+    };
+
+    await dlg;
+    box.onclick = null;
+    box.classList.remove('co-busy');
+    await this.show_payments();
+    this.notifier?.refresh();
+    if (outcome === 'pending') this.ok('Potvrzení odeslání platby bylo zaznamenáno. Platba čeká na ověření administrátorem.');
+  }
+
+  /* Admin: ověření převodů (stav „čeká na ověření“) */
+  async show_payadmin() {
+    const { batches } = await API.adminPayments();
+    const month = new Intl.DateTimeFormat('cs-CZ', { month: 'long', year: 'numeric' });
+    const per = (x) => month.format(new Date(`${x}-01T12:00:00`));
+    this.body.innerHTML = batches.length ? `<p class="hint">Převody, které žáci označili jako odeslané. Potvrďte je po připsání platby na účet (variabilní symbol musí sedět).</p>
+      <div class="table-wrap"><table class="tbl"><thead><tr><th>Žák</th><th>Doklady</th><th>Var. symbol</th><th>Odesláno</th><th>Celkem</th><th></th></tr></thead><tbody>
+      ${batches.map((b) => `<tr><td><strong>${esc(b.student)}</strong><br><small class="muted-s">${esc(b.email || '')}</small></td>
+        <td><ul style="margin:0;padding:0;list-style:none;font-size:.88rem">${b.items.map((i) => `<li>${esc(i.title)} <span class="muted-s">(${esc(per(i.period))}, ${czk.format(i.amount)} Kč)</span></li>`).join('')}</ul></td>
+        <td>${esc(b.vs || '')}</td><td>${fmtDate(sqlDate(b.submitted_at))}</td><td><strong>${czk.format(b.total)} Kč</strong></td>
+        <td><div class="row-actions"><button type="button" class="btn-sm" data-approve="${b.id}" data-name="${esc(b.student)}" data-total="${b.total}">Potvrdit přijetí</button>
+          <button type="button" class="btn-sm ghost danger" data-reject="${b.id}" data-name="${esc(b.student)}">Zamítnout</button></div></td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="empty">Žádné platby nečekají na ověření.</p>';
+    this.body.onclick = async (e) => {
+      const a = e.target.closest('[data-approve]'), r = e.target.closest('[data-reject]');
+      if (!a && !r) return;
+      const el = a || r;
+      const yes = await this.confirmDlg(a
+        ? { title: 'Potvrdit přijetí platby', text: `Potvrdit, že platba ${czk.format(Number(a.dataset.total))} Kč od žáka ${a.dataset.name} dorazila na účet?`, yes: 'Ano, potvrdit', danger: false }
+        : { title: 'Zamítnout platbu', text: `Zamítnout převod od žáka ${r.dataset.name}? Doklady budou opět ke zaplacení.`, yes: 'Ano, zamítnout' });
+      if (!yes) return;
       try {
-        const r = await API.pay(one ? { ids: [Number(one.dataset.payOne)] } : {});
-        await this.dialog({
-          title: 'Platba proběhla (test)', big: true,
-          html: `<p class="dlg-sub">Zaplaceno ${czk.format(r.total)} Kč za ${r.paid} ${r.paid === 1 ? 'kurz' : 'kurzy'}.</p><p class="hint">Stav dokladů se změnil na „Zaplaceno“.</p>`,
-          actions: [{ id: 'ok', label: 'Zavřít', cls: 'btn fill primary' }]
-        });
-        await this.show_payments();
-        this.notifier?.refresh();
-      } catch (er) { (one || all).disabled = false; this.err(er.message); }
+        a ? await API.approvePay(el.dataset.approve) : await API.rejectPay(el.dataset.reject);
+        await this.show_payadmin();
+        this.ok(a ? 'Platba byla potvrzena.' : 'Platba byla zamítnuta.');
+      } catch (er) { this.err(er.message); }
     };
   }
 
@@ -1009,28 +1424,69 @@ class Account {
       form = this.groups.length ? `<form class="panel" id="mat-form"><h2>Přidat materiál</h2><div class="form-row">
         <label>Skupina<select name="group_id" required>${options(this.groups, 'id', 'title')}</select></label>
         <label>Název<input name="title" required maxlength="120"></label>
-        <label>Typ<select name="kind"><option value="pdf">PDF</option><option value="link">Odkaz</option><option value="video">Video</option><option value="homework">Domácí úkol</option></select></label>
+        <label>Typ<select name="kind"><option value="pdf">PDF / prezentace</option><option value="link">Odkaz</option><option value="video">Video</option><option value="homework">Domácí úkol</option></select></label>
         <label>Odkaz (URL)<input name="url" type="url" required placeholder="https://…"></label>
         <button class="btn fill" type="submit">Přidat</button></div></form>`
         : '<p class="hint">Nemáte přiřazenou žádnou skupinu, materiály zatím nelze přidávat.</p>';
     }
-    const manage = role !== 'student';
-    const list = items.length ? `<ul class="mat-list">${items.map((m) => `<li>${icon('file')}
-      <a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
-      <small>${esc(m.subject)}${m.group_title ? ' · ' + esc(m.group_title) : ''}${role === 'admin' ? ' · ' + esc(m.uploader) : ''}</small>
-      ${manage ? `<button type="button" class="btn-sm ghost" data-del="${m.id}" aria-label="Smazat ${esc(m.title)}">Smazat</button>` : ''}</li>`).join('')}</ul>`
+    if (!this.mat) this.mat = { q: '', kind: 'all', subject: 'all' };
+    const subjects = [...new Set(items.map((m) => m.subject))].sort((a, b) => COLL.compare(a, b));
+    if (this.mat.subject !== 'all' && !subjects.includes(this.mat.subject)) this.mat.subject = 'all';
+    this.matManage = role !== 'student';
+    this.matItems = items.map((m) => ({ m, search: norm(`${m.title} ${m.subject} ${m.group_title || ''} ${MAT_KINDS[m.kind] || ''}`) }));
+    const chips = [['all', 'Vše', items.length], ...Object.keys(MAT_KINDS).filter((k) => items.some((m) => m.kind === k)).map((k) => [k, MAT_KINDS[k], items.filter((m) => m.kind === k).length])];
+    const tools = items.length ? `
+      <div class="mat-tools">
+        <input type="search" id="mat-q" value="${esc(this.mat.q)}" placeholder="Hledat materiál…" aria-label="Hledat materiál" autocomplete="off">
+        <div class="seg" role="group" aria-label="Typ materiálu">
+          ${chips.map(([v, t, n]) => `<button type="button" data-mkind="${v}" aria-pressed="${this.mat.kind === v}">${t} <span class="cnt">${n}</span></button>`).join('')}
+        </div>
+        ${subjects.length > 1 ? `<label>Předmět<select id="mat-subject"><option value="all">Všechny předměty</option>${subjects.map((x) => `<option value="${esc(x)}"${this.mat.subject === x ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></label>` : ''}
+      </div>
+      <p class="hint" id="mat-count" aria-live="polite"></p>
+      <ul class="mat-list" id="mat-list"></ul>
+      <p class="empty" id="mat-empty" hidden>Žádný materiál neodpovídá hledání. <button type="button" class="link-btn" data-mreset>Zrušit filtry</button></p>`
       : '<p class="empty">Zatím nejsou k dispozici žádné materiály.</p>';
-    this.body.innerHTML = form + list;
+    this.body.innerHTML = form + tools;
+
     this.bind('mat-form', async (f) => {
       await http('/api/materials', { method: 'POST', body: { ...f, group_id: Number(f.group_id) } });
       await this.show_materials();
       this.ok('Materiál byl přidán.');
     });
+    this.body.oninput = (e) => { if (e.target.id === 'mat-q') { this.mat.q = e.target.value; this.drawMaterials(); } };
+    this.body.onchange = (e) => { if (e.target.id === 'mat-subject') { this.mat.subject = e.target.value; this.drawMaterials(); } };
     this.body.onclick = async (e) => {
+      const k = e.target.closest('[data-mkind]');
+      if (k) {
+        this.mat.kind = k.dataset.mkind;
+        this.body.querySelectorAll('[data-mkind]').forEach((x) => x.setAttribute('aria-pressed', String(x === k)));
+        return this.drawMaterials();
+      }
+      if (e.target.closest('[data-mreset]')) { this.mat = { q: '', kind: 'all', subject: 'all' }; return this.show_materials(); }
       const b = e.target.closest('[data-del]');
-      if (!b || !confirm('Opravdu smazat tento materiál?')) return;
+      if (!b) return;
+      const ok = await this.confirmDlg({ title: 'Smazat materiál', text: `Opravdu chcete smazat materiál „${b.dataset.title}“? Tuto akci nelze vrátit.`, yes: 'Ano, smazat' });
+      if (!ok) return;
       try { await API.delMaterial(b.dataset.del); await this.show_materials(); this.ok('Materiál byl smazán.'); } catch (er) { this.err(er.message); }
     };
+    this.drawMaterials();
+  }
+
+  /* Okamžité filtrování nad načtenými daty (hledání bez diakritiky přes norm()) */
+  drawMaterials() {
+    const host = $('mat-list');
+    if (!host) return;
+    const role = this.user.role, { q, kind, subject } = this.mat, nq = norm(q);
+    const list = this.matItems.filter(({ m, search }) =>
+      (kind === 'all' || m.kind === kind) && (subject === 'all' || m.subject === subject) && (!nq || search.includes(nq)));
+    host.innerHTML = list.map(({ m }) => `<li>${icon(MAT_ICONS[m.kind] || 'file')}
+      <a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
+      <span class="tag-opt muted">${esc(MAT_KINDS[m.kind] || m.kind)}</span>
+      <small>${esc(m.subject)}${m.group_title ? ' · ' + esc(m.group_title) : ''}${role === 'admin' ? ' · ' + esc(m.uploader) : ''}</small>
+      ${this.matManage ? `<button type="button" class="btn-sm ghost" data-del="${m.id}" data-title="${esc(m.title)}" aria-label="Smazat ${esc(m.title)}">Smazat</button>` : ''}</li>`).join('');
+    $('mat-count').textContent = `Zobrazeno ${list.length} z ${this.matItems.length} materiálů`;
+    $('mat-empty').hidden = list.length > 0;
   }
 
   async show_chat() {
@@ -1248,6 +1704,13 @@ class Account {
     return c.format === 'online' ? `${icon('globe')}Online – odkudkoli` : `${icon('pin')}${esc(c.city_name || 'Prezenčně')}`;
   }
 
+  lessonProgress(c) {
+    if (!c.lessons_total) return '<p class="course-note">Rozvrh se připravuje.</p>';
+    const done = c.lessons_total - c.lessons_left, pct = Math.round((done / c.lessons_total) * 100);
+    return `<div class="lesson-prog"><div class="att-top"><span>Pokrok kurzu</span><strong>${done} / ${c.lessons_total} lekcí</strong></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="${c.lessons_total}" aria-valuenow="${done}" aria-label="Odučeno ${done} z ${c.lessons_total} lekcí"><i style="width:${pct}%"></i></div></div>`;
+  }
+
   coursesCurrentHtml(list) {
     if (!list.length) {
       return `<p class="empty">Zatím nemáte žádné probíhající kurzy. <button type="button" class="link-btn" data-ctab="catalog">Vybrat kurz v katalogu</button></p>`;
@@ -1263,9 +1726,10 @@ class Account {
       const teacher = c.teacher_name ? `${esc(c.teacher_name)}${c.teacher_exp != null ? ` · praxe ${yearsText(c.teacher_exp)}` : ''}` : 'bude upřesněn';
       return `
       <article class="card course-card" data-slug="${esc(c.subject_slug || '')}">
-        <div class="card-head"><span class="tag-opt${c.kind === 'solo' ? ' muted' : ''}">${c.kind === 'solo' ? 'Individuální 1-na-1' : 'Skupina'}</span><span class="badge free">Místo zajištěno</span></div>
+        <div class="card-head"><span class="tag-opt${c.kind === 'solo' ? ' muted' : ''}">${c.kind === 'solo' ? 'Individuální 1-na-1' : 'Skupina'}</span><span class="badge free">Probíhá</span></div>
         <h3>${esc(c.title)}</h3>
         <p class="where-line">${this.courseWhere(c)}</p>
+        ${this.lessonProgress(c)}
         <div class="next-lesson">
           <small>Nejbližší lekce</small>
           <strong>${n ? esc(fmtLessonSlot(n.starts_at, n.ends_at)) : 'Zatím nenaplánována'}</strong>
@@ -1352,19 +1816,47 @@ class Account {
   async show_attendance() {
     const rows = await API.attendance();
     if (!rows.length) { this.body.innerHTML = '<p class="empty">Docházka se zobrazí po první odučené lekci.</p>'; return; }
-    const n = (s) => rows.filter((r) => r.status === s).length;
-    const ATT = { present: ['free', 'Přítomen'], excused: ['few', 'Omluven'], absent: ['full', 'Nepřítomen'] };
+    if (!this.att) this.att = { subject: 'all', status: 'all' };
+    this.attRows = rows;
+    const subjects = [...new Set(rows.map((r) => r.subject))].sort((a, b) => COLL.compare(a, b));
+    if (this.att.subject !== 'all' && !subjects.includes(this.att.subject)) this.att.subject = 'all';
     this.body.innerHTML = `
-      <div class="stat-row">
-        <div class="stat"><strong>${Math.round((n('present') / rows.length) * 100)} %</strong><span>Docházka celkem</span></div>
-        <div class="stat"><strong>${n('present')}</strong><span>Přítomen</span></div>
-        <div class="stat"><strong>${n('excused')}</strong><span>Omluveno</span></div>
-        <div class="stat"><strong>${n('absent')}</strong><span>Neomluveno</span></div>
+      <div class="att-tools">
+        <div class="seg" role="group" aria-label="Stav docházky" id="att-status"></div>
+        ${subjects.length > 1 ? `<label>Kurz / předmět<select id="att-subject"><option value="all">Všechny kurzy</option>${subjects.map((x) => `<option value="${esc(x)}"${this.att.subject === x ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></label>` : ''}
       </div>
-      <div class="table-wrap"><table class="tbl"><thead><tr><th>Datum</th><th>Předmět / skupina</th><th>Stav</th></tr></thead><tbody>
-      ${rows.map((r) => { const [c, t] = ATT[r.status] || ['few', r.status];
+      <div id="att-out"></div>`;
+    this.body.onchange = (e) => { if (e.target.id === 'att-subject') { this.att.subject = e.target.value; this.drawAttendance(); } };
+    this.body.onclick = (e) => {
+      const b = e.target.closest('[data-astatus]');
+      if (!b) return;
+      this.att.status = b.dataset.astatus;
+      this.drawAttendance();
+    };
+    this.drawAttendance();
+  }
+
+  /* Souhrn (procento + ukazatel) se počítá za vybraný kurz; tabulku navíc zužuje filtr stavu */
+  drawAttendance() {
+    const { subject, status } = this.att;
+    const base = this.attRows.filter((r) => subject === 'all' || r.subject === subject);
+    const n = (st) => base.filter((r) => r.status === st).length;
+    const pct = base.length ? Math.round((n('present') / base.length) * 100) : 0;
+    const list = base.filter((r) => status === 'all' || r.status === status);
+    const chips = [['all', 'Vše', base.length], ['present', 'Přítomen', n('present')], ['excused', 'Omluven', n('excused')], ['absent', 'Nepřítomen', n('absent')]];
+    $('att-status').innerHTML = chips.map(([v, t, c]) => `<button type="button" data-astatus="${v}" aria-pressed="${status === v}">${t} <span class="cnt">${c}</span></button>`).join('');
+    $('att-out').innerHTML = `
+      <div class="att-summary">
+        <div class="att-meter">
+          <div class="att-top"><span>Docházka${subject === 'all' ? ' celkem' : ` – ${esc(subject)}`}</span><strong>${pct} %</strong></div>
+          <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="Docházka ${pct} %"><i style="width:${pct}%"></i></div>
+          <small>Přítomen ${n('present')} z ${base.length} lekcí · omluveno ${n('excused')}× · neomluveno ${n('absent')}×</small>
+        </div>
+      </div>
+      ${list.length ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>Datum</th><th>Předmět / skupina</th><th>Stav</th></tr></thead><tbody>
+      ${list.map((r) => { const [c, t] = ATT_LABELS[r.status] || ['few', r.status];
         return `<tr><td>${fmtDate(r.starts_at)}</td><td>${esc(r.subject)} — ${esc(r.group_title)}</td><td><span class="badge ${c}">${t}</span></td></tr>`; }).join('')}
-      </tbody></table></div>`;
+      </tbody></table></div>` : '<p class="empty">Pro tento filtr nejsou žádné záznamy.</p>'}`;
   }
 
   /* ---------- Anketa (první přihlášení) a nastavení profilu: jeden formulář ---------- */
@@ -1547,9 +2039,8 @@ class Account {
     } catch (er) { this.err(er.message); }
   }
 
-  /* Skupiny seskupené podle oboru a typu: „Kytara (1-na-1): Brno, Ostrava, Plzeň“; při větším počtu pod rozbalovací položkou */
-  groupsSummary(groups, open) {
-    if (!groups.length) return '<span class="muted-s">—</span>';
+  /* Skupiny seskupené podle oboru a typu: „Kytara (1-na-1): Brno, Ostrava, Plzeň“ */
+  groupsList(groups) {
     const map = new Map();
     for (const g of groups) {
       const key = `${g.subject}|${g.kind}`;
@@ -1559,10 +2050,27 @@ class Account {
       e.ids.push(g.id);
     }
     const lines = [...map.values()].sort((a, b) => COLL.compare(a.subject, b.subject) || a.kind.localeCompare(b.kind));
-    const ul = `<ul style="margin:0;padding:0;list-style:none;display:grid;gap:4px;font-size:.88rem">${lines.map((e) =>
+    return `<ul style="margin:0;padding:0;list-style:none;display:grid;gap:4px;font-size:.88rem">${lines.map((e) =>
       `<li title="Skupiny: ${e.ids.map((i) => '#' + i).join(', ')}"><strong>${esc(e.subject)}</strong> <span class="muted-s">(${e.kind === 'solo' ? '1-na-1' : 'skupina'})</span>: ${[...e.places].sort((a, b) => COLL.compare(a, b)).map(esc).join(', ')}</li>`).join('')}</ul>`;
-    if (lines.length <= 3) return ul;
-    return `<details${open ? ' open' : ''}><summary class="link-btn" style="cursor:pointer">Zobrazit všechny skupiny (${groups.length}) ▾</summary><div style="margin-top:8px">${ul}</div></details>`;
+  }
+
+  groupsSummary(groups, open) {
+    if (!groups.length) return '<span class="muted-s">—</span>';
+    const lines = new Set(groups.map((g) => `${g.subject}|${g.kind}`)).size;
+    if (lines <= 3) return this.groupsList(groups);
+    return `<details${open ? ' open' : ''}><summary class="link-btn" style="cursor:pointer">Zobrazit všechny skupiny (${groups.length}) ▾</summary><div style="margin-top:8px">${this.groupsList(groups)}</div></details>`;
+  }
+
+  /* Učitel: „4 skupiny · 34 žáků“ (rozbalí seznam); od 8 skupin měkké upozornění na vytížení */
+  teacherLoad(u, open) {
+    const n = u.groups.length;
+    if (!n) return '<span class="muted-s">Bez skupin</span>';
+    const kids = u.groups.reduce((sum, g) => sum + (g.taken || 0), 0);
+    const sk = n === 1 ? 'skupina' : n <= 4 ? 'skupiny' : 'skupin';
+    const zk = kids === 1 ? 'žák' : kids >= 2 && kids <= 4 ? 'žáci' : 'žáků';
+    return `<details${open ? ' open' : ''}><summary class="link-btn" style="cursor:pointer">${n} ${sk} · ${kids} ${zk} ▾</summary>
+      <div style="margin-top:8px">${this.groupsList(u.groups)}</div></details>
+      ${n >= 8 ? '<div style="margin-top:6px"><span class="badge few">Vysoké vytížení lektora</span></div>' : ''}`;
   }
 
   drawUsers() {
@@ -1581,9 +2089,9 @@ class Account {
     $('user-count').textContent = `Zobrazeno ${list.length} z ${inTab.length}`;
     host.innerHTML = list.length ? `<div class="table-wrap"><table class="tbl"><thead><tr>
         <th>Jméno</th><th>Kontakt</th><th>${this.usersTab === 'teacher' ? 'Vedené skupiny' : 'Skupiny a kurzy'}</th><th>Role</th><th></th></tr></thead><tbody>
-      ${list.map((u) => `<tr><td><strong>${esc(u.full_name || '—')}</strong></td>
+      ${list.map((u) => `<tr><td><strong>${esc(u.full_name || '—')}</strong>${u.role === 'teacher' && u.experience_years != null ? `<br><small class="muted-s">Praxe ${yearsText(u.experience_years)}</small>` : ''}</td>
         <td>${esc(u.email || u.phone || '')}</td>
-        <td>${this.groupsSummary(u.groups, !!q)}</td>
+        <td>${this.usersTab === 'teacher' ? this.teacherLoad(u, !!q) : this.groupsSummary(u.groups, !!q)}</td>
         <td><select data-role="${u.id}" aria-label="Role" ${u.id === this.user.id ? 'disabled title="Vlastní roli změnit nelze"' : ''}>
           ${Object.entries(ROLE_NAMES).map(([k, v]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
         <td>${u.role !== 'admin' && u.id !== this.user.id ? `<button type="button" class="icon-btn" data-del-user="${u.id}" style="color:var(--bad)" aria-label="Smazat uživatele ${esc(u.full_name || '')}" title="Smazat uživatele">${icon('trash')}</button>` : ''}</td></tr>`).join('')}
@@ -1610,7 +2118,7 @@ class Account {
         <label>Název<input name="title" required maxlength="80" placeholder="Fotbal 8–10 let"></label>
         <label>Typ<select name="kind"><option value="group">Skupina</option><option value="solo">Individuální</option></select></label>
         <label>Formát<select name="format"><option value="onsite">Prezenčně</option><option value="online">Online</option></select></label>
-        <label>Město<select name="city_id">${options(this.cities, 'id', 'name')}</select></label>
+        <label>Město<select name="city_id">${options(this.cities, 'id', 'name')}</select><small class="field-hint" id="city-hint"></small></label>
         <label>Věk od<input name="age_min" type="number" min="4" max="17" required style="width:80px"></label>
         <label>Věk do<input name="age_max" type="number" min="4" max="17" required style="width:80px"></label>
         <label>Míst<input name="capacity" type="number" min="1" value="10" required style="width:80px"></label>
@@ -1645,7 +2153,21 @@ class Account {
 
     const gf = $('group-form');
     const subjById = (id) => subjects.find((x) => String(x.id) === String(id));
-    const syncCity = () => { gf.city_id.disabled = gf.format.value === 'online'; };
+    // prezenční skupiny lektora jsou jen ve městě (městech), kde už prezenčně učí
+    const teacherCities = (tid) => {
+      const mp = new Map();
+      groups.filter((x) => String(x.teacher_id) === String(tid) && x.format === 'onsite' && x.city_id).forEach((x) => mp.set(x.city_id, x.city_name));
+      return mp;
+    };
+    const syncCity = () => {
+      const online = gf.format.value === 'online';
+      const cs = !online && gf.teacher_id.value ? teacherCities(gf.teacher_id.value) : new Map();
+      gf.city_id.disabled = online;
+      [...gf.city_id.options].forEach((o) => { o.disabled = cs.size > 0 && !cs.has(Number(o.value)); });
+      if (cs.size && !cs.has(Number(gf.city_id.value))) gf.city_id.value = String([...cs.keys()][0]);
+      const names = [...cs.values()];
+      $('city-hint').textContent = cs.size ? (names.length === 1 ? `Lektor již vyučuje prezenčně v městě ${names[0]}` : `Lektor již vyučuje prezenčně v městech: ${names.join(', ')}`) : '';
+    };
     const syncSubject = () => {
       const sub = subjById(gf.subject_id.value);
       const sport = sub?.category === 'sport';
@@ -1656,6 +2178,7 @@ class Account {
       syncCity();
     };
     gf.format.addEventListener('change', syncCity);
+    gf.teacher_id.addEventListener('change', syncCity);
     gf.subject_id.addEventListener('change', syncSubject);
     syncSubject();
 
@@ -1677,7 +2200,7 @@ class Account {
       const d = e.target.closest('[data-del-subject]');
       const sv = e.target.closest('[data-save-group]');
       try {
-        if (d && confirm('Smazáním oboru se smažou i všechny jeho skupiny a lekce. Pokračovat?')) {
+        if (d && await this.confirmDlg({ title: 'Smazat obor', text: 'Smazáním oboru se smažou i všechny jeho skupiny a lekce. Pokračovat?', yes: 'Ano, smazat obor' })) {
           await API.delSubject(d.dataset.delSubject); await reload('Obor byl smazán.'); refreshSite();
         }
         if (sv) {

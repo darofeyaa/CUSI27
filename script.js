@@ -20,6 +20,20 @@ const db = new DatabaseSync(process.env.DB_FILE || 'smartschool.db');
 const google = new OAuth2Client(GOOGLE_CLIENT_ID);
 const app = express();
 app.set('trust proxy', 1);
+/* Stripe webhook potřebuje surové tělo požadavku (kontrola podpisu), proto je před express.json() */
+app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), (req, res) => {
+  const st = getStripe();
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!st || !secret) return res.status(503).send('Stripe webhook není nastaven (STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET).');
+  let event;
+  try { event = st.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret); }
+  catch (e) { return res.status(400).send(`Webhook Error: ${e.message}`); }
+  if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+    const session = event.data.object;
+    if (session.payment_status === 'paid') settleStripeSession(session);
+  }
+  res.json({ received: true });
+});
 app.use(express.json({ limit: '50kb' }), cookieParser());
 app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
@@ -236,11 +250,35 @@ CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL, title TEXT NOT NULL,
   period TEXT NOT NULL, amount INTEGER NOT NULL CHECK (amount >= 0),
-  status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','paid')),
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), paid_at TEXT, method TEXT,
+  status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','pending','paid')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), paid_at TEXT, method TEXT, stripe_session TEXT, vs TEXT, submitted_at TEXT,
   UNIQUE (user_id, group_id, period));
 CREATE INDEX IF NOT EXISTS idx_pay_user ON payments (user_id, status, period);
 `);
+
+/* payments: nový stav „pending“ (převod čeká na ověření) + sloupce pro Stripe a převod – přestavba tabulky starší DB */
+if (!/'pending'/.test(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'").get().sql)) {
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(`
+    CREATE TABLE payments_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL, title TEXT NOT NULL,
+      period TEXT NOT NULL, amount INTEGER NOT NULL CHECK (amount >= 0),
+      status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','pending','paid')),
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), paid_at TEXT, method TEXT,
+      stripe_session TEXT, vs TEXT, submitted_at TEXT,
+      UNIQUE (user_id, group_id, period));
+    INSERT INTO payments_new (id, user_id, group_id, title, period, amount, status, created_at, paid_at, method)
+      SELECT id, user_id, group_id, title, period, amount, status, created_at, paid_at, method FROM payments;
+    DROP TABLE payments;
+    ALTER TABLE payments_new RENAME TO payments;
+    CREATE INDEX IF NOT EXISTS idx_pay_user ON payments (user_id, status, period);`);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  db.exec('PRAGMA foreign_keys = ON');
+}
 
 /* Sport (kategorie 'sport') se vyučuje jen prezenčně: úklid starých dat + pojistka přímo v databázi */
 db.exec(`
@@ -1080,7 +1118,44 @@ app.post('/api/notifications/read', auth(), wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-/* ---------- Platby (testovací režim: bez platební brány) ---------- */
+/* ---------- Platby: Stripe Checkout (karta, Google Pay, Apple Pay) + bankovní převod s QR kódem (SPAYD) ----------
+   .env:  STRIPE_SECRET_KEY=sk_test_…      (Stripe Dashboard → Developers → API keys)
+          STRIPE_WEBHOOK_SECRET=whsec_…    (volitelné; webhook URL: /api/webhooks/stripe)
+          APP_URL=https://vase-domena.cz   (volitelné; návratové adresy po platbě)
+          PAY_IBAN / PAY_ACCOUNT / PAY_HOLDER  (údaje pro převod a QR platbu)
+   Balíček: npm install stripe */
+const STRIPE_HELP = 'Online platba není nastavena. Do souboru .env vložte testovací klíč: STRIPE_SECRET_KEY=sk_test_… (Stripe Dashboard → Developers → API keys), nainstalujte balíček příkazem „npm install stripe“ a restartujte server.';
+let stripeClient = null, stripeProblem = STRIPE_HELP;
+function getStripe() {
+  if (stripeClient) return stripeClient;
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key || !/^sk_(test|live)_/.test(key)) { stripeProblem = STRIPE_HELP; return null; }
+  try { stripeClient = require('stripe')(key); }
+  catch { stripeProblem = 'Chybí balíček stripe. Spusťte „npm install stripe“ a restartujte server.'; return null; }
+  return stripeClient;
+}
+if (!process.env.STRIPE_SECRET_KEY) console.warn('[!] STRIPE_SECRET_KEY není nastaven – online platby nebudou fungovat. Přidejte do .env řádek STRIPE_SECRET_KEY=sk_test_… a spusťte „npm install stripe“.');
+if (!process.env.PAY_IBAN) console.warn('[!] PAY_IBAN není nastaven – QR platba používá DEMO účet. Nastavte PAY_IBAN, PAY_ACCOUNT a PAY_HOLDER v .env.');
+
+const invoiceNo = (r) => `SS-${r.period.replace('-', '')}-${String(r.id).padStart(4, '0')}`;
+const invoiceVs = (r) => invoiceNo(r).replace(/\D/g, '');                  // 10 číslic: RRRRMM + číslo dokladu
+const transferVs = (rows, userId) => rows.length === 1 ? invoiceVs(rows[0]) : `${rows[0].period.replace('-', '')}${String(userId).padStart(4, '0')}`;
+const asciiUp = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9 .,-]/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+const bankInfo = () => ({
+  holder: process.env.PAY_HOLDER || 'SmartSchool s.r.o.',
+  account: process.env.PAY_ACCOUNT || '19-2000145399/0800',
+  iban: String(process.env.PAY_IBAN || 'CZ6508000000192000145399').replace(/\s+/g, ''),
+  demo: !process.env.PAY_IBAN
+});
+
+/* doklady uživatele podle :id (+ volitelně další ids); všechny musí patřit uživateli */
+const payRowsOf = (userId, primaryId, ids) => {
+  const want = [...new Set([Number(primaryId), ...(Array.isArray(ids) ? ids.map(Number) : [])].filter(Boolean))];
+  if (!want.length) return null;
+  const rows = all(`SELECT id, title, period, amount, status FROM payments WHERE user_id = ? AND id IN (${want.map(() => '?').join(',')}) ORDER BY id`, userId, ...want);
+  return rows.length === want.length ? rows : null;
+};
+
 app.get('/api/student/payments', auth('student'), needProfile, wrap(async (req, res) => {
   const uid = req.user.id, period = periodNow();
   // doklady za aktuální měsíc vznikají automaticky pro každý aktivní (nedokončený) kurz
@@ -1089,29 +1164,161 @@ app.get('/api/student/payments', auth('student'), needProfile, wrap(async (req, 
         AND NOT EXISTS (SELECT 1 FROM schedule s2 WHERE s2.group_id = g.id AND s2.ends_at > ${NOW_ISO}))`, uid);
   for (const g of active)
     run("INSERT OR IGNORE INTO payments (user_id, group_id, title, period, amount, status) VALUES (?,?,?,?,?,'due')", uid, g.id, g.title, period, g.price);
-  const rows = all('SELECT id, group_id, title, period, amount, status, created_at, paid_at, method FROM payments WHERE user_id = ? ORDER BY period DESC, id DESC', uid)
-    .map((r) => ({ ...r, invoice: `SS-${r.period.replace('-', '')}-${String(r.id).padStart(4, '0')}` }));
+  const rows = all('SELECT id, group_id, title, period, amount, status, created_at, paid_at, submitted_at, method, vs FROM payments WHERE user_id = ? ORDER BY period DESC, id DESC', uid)
+    .map((r) => ({ ...r, invoice: invoiceNo(r) }));
   const due = rows.filter((r) => r.status === 'due');
   res.json({
     period, due,
+    pending: rows.filter((r) => r.status === 'pending'),
     total_due: due.reduce((sum, r) => sum + r.amount, 0),
     history: rows.filter((r) => r.status === 'paid').sort((a, b) => String(b.paid_at).localeCompare(String(a.paid_at)))
   });
 }));
 
-app.post('/api/student/payments/pay', auth('student'), needProfile, wrap(async (req, res) => {
-  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Boolean) : null;
-  const rows = all("SELECT id, amount FROM payments WHERE user_id = ? AND status = 'due'", req.user.id)
-    .filter((r) => !ids || ids.includes(r.id));
-  if (!rows.length) return fail(res, 400, 'Žádný doklad k úhradě.');
+/* ----- Stripe Checkout ----- */
+const idsOfSession = (session) =>
+  String(session.metadata?.paymentIds || session.metadata?.paymentId || '').split(',').map(Number).filter(Boolean);
+
+/* Označí doklady ze zaplacené relace jako zaplacené (idempotentní; kontroluje částku a měnu) */
+const settleStripeSession = (session) => {
+  const ids = idsOfSession(session);
+  const uid = Number(session.metadata?.userId);
+  if (!ids.length || !uid) return 0;
+  const rows = all(`SELECT id, amount, status FROM payments WHERE user_id = ? AND id IN (${ids.map(() => '?').join(',')})`, uid, ...ids);
+  if (rows.length !== ids.length) return 0;
+  const sum = rows.reduce((t, r) => t + r.amount, 0);
+  if (session.amount_total !== sum * 100 || String(session.currency || '').toLowerCase() !== 'czk') return 0;
+  const todo = rows.filter((r) => r.status !== 'paid');
+  if (!todo.length) return 0;
   const now = new Date().toISOString();
   db.exec('BEGIN');
   try {
-    for (const r of rows) run("UPDATE payments SET status = 'paid', paid_at = ?, method = 'test' WHERE id = ?", now, r.id);
-    notify(req.user.id, 'payment', 'Platba přijata (test)', `Zaplaceno ${rows.reduce((sum, r) => sum + r.amount, 0)} Kč za ${rows.length} ${rows.length === 1 ? 'kurz' : 'kurzy'}.`, '#/ucet/payments');
+    for (const r of todo) run("UPDATE payments SET status = 'paid', paid_at = ?, method = 'stripe', stripe_session = ? WHERE id = ?", now, session.id, r.id);
+    notify(uid, 'payment', 'Platba přijata (Stripe)', `Zaplaceno ${todo.reduce((t, r) => t + r.amount, 0)} Kč za ${todo.length} ${todo.length === 1 ? 'kurz' : 'kurzy'}.`, '#/ucet/payments');
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
-  res.json({ ok: true, paid: rows.length, total: rows.reduce((sum, r) => sum + r.amount, 0) });
+  return todo.length;
+};
+
+app.post('/api/payments/:id/create-checkout-session', auth('student'), needProfile, wrap(async (req, res) => {
+  const st = getStripe();
+  if (!st) return fail(res, 503, stripeProblem);
+  const rows = payRowsOf(req.user.id, req.params.id, req.body?.ids);
+  if (!rows) return fail(res, 404, 'Doklad nenalezen.');
+  if (rows.some((r) => r.status !== 'due')) return fail(res, 409, 'Některý z dokladů je už zaplacený nebo čeká na ověření.');
+  if (rows.some((r) => r.amount < 15)) return fail(res, 400, 'Minimální částka online platby je 15 Kč.');
+  const origin = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+  const me = one('SELECT email FROM users WHERE id = ?', req.user.id);
+  let session;
+  try {
+    session = await st.checkout.sessions.create({
+      mode: 'payment',
+      payment_method_types: ['card'],                  // Stripe v rámci „card“ nabídne i Google Pay a Apple Pay (zapnuté v Dashboardu, Apple Pay vyžaduje HTTPS doménu)
+      line_items: rows.map((r) => ({
+        quantity: 1,
+        price_data: { currency: 'czk', unit_amount: r.amount * 100, product_data: { name: r.title, description: `SmartSchool · období ${r.period} · doklad ${invoiceNo(r)}` } }
+      })),
+      metadata: { paymentId: String(Number(req.params.id)), paymentIds: rows.map((r) => r.id).join(','), userId: String(req.user.id) },
+      client_reference_id: String(Number(req.params.id)),
+      ...(me?.email && !me.email.endsWith(TEST_DOMAIN) ? { customer_email: me.email } : {}),
+      success_url: `${origin}/?stripe_session={CHECKOUT_SESSION_ID}&pay=${Number(req.params.id)}`,
+      cancel_url: `${origin}/?stripe_cancel=${Number(req.params.id)}`
+    });
+  } catch (e) {
+    console.error('Stripe error:', e.message);
+    return fail(res, 502, 'Platební bránu Stripe se nepodařilo kontaktovat. Zkontrolujte klíč STRIPE_SECRET_KEY.');
+  }
+  run(`UPDATE payments SET stripe_session = ? WHERE id IN (${rows.map(() => '?').join(',')})`, session.id, ...rows.map((r) => r.id));
+  res.json({ ok: true, id: session.id, url: session.url });
+}));
+
+app.post('/api/payments/:id/verify-stripe', auth('student'), needProfile, wrap(async (req, res) => {
+  const st = getStripe();
+  if (!st) return fail(res, 503, stripeProblem);
+  const sessionId = String(req.body?.sessionId ?? '');
+  if (!/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) return fail(res, 400, 'Neplatné ID platební relace.');
+  let session;
+  try { session = await st.checkout.sessions.retrieve(sessionId); }
+  catch (e) { console.error('Stripe error:', e.message); return fail(res, 502, 'Stav platby se nepodařilo ověřit u Stripe.'); }
+  if (Number(session.metadata?.userId) !== req.user.id || !idsOfSession(session).includes(Number(req.params.id))) return fail(res, 403, NO_ACCESS);
+  if (session.payment_status !== 'paid') return res.json({ ok: true, paid: false, status: session.payment_status });
+  res.json({ ok: true, paid: true, settled: settleStripeSession(session) });
+}));
+
+/* ----- Bankovní převod: QR platba (SPAYD) + potvrzení odeslání (čeká na ověření administrátorem) ----- */
+app.post('/api/payments/:id/bank-transfer', auth('student'), needProfile, wrap(async (req, res) => {
+  const rows = payRowsOf(req.user.id, req.params.id, req.body?.ids);
+  if (!rows) return fail(res, 404, 'Doklad nenalezen.');
+  if (rows.some((r) => r.status === 'paid')) return fail(res, 409, 'Některý z dokladů je už zaplacený.');
+  const total = rows.reduce((t, r) => t + r.amount, 0);
+  const vs = transferVs(rows, req.user.id);
+  const bank = bankInfo();
+  const msg = asciiUp(`SmartSchool ${rows.length === 1 ? rows[0].title : 'platba za kurzy'}`).slice(0, 60);
+  const spayd = `SPD*1.0*ACC:${bank.iban}*AM:${total.toFixed(2)}*CC:CZK*X-VS:${vs}*MSG:${msg}`;    // Czech QR Platba
+  res.json({ spayd, vs, amount: total, ...bank });
+}));
+
+app.post('/api/payments/:id/confirm-transfer', auth('student'), needProfile, wrap(async (req, res) => {
+  const rows = payRowsOf(req.user.id, req.params.id, req.body?.ids);
+  if (!rows) return fail(res, 404, 'Doklad nenalezen.');
+  if (rows.some((r) => r.status !== 'due')) return fail(res, 409, 'Některý z dokladů je už zaplacený nebo čeká na ověření.');
+  const vs = transferVs(rows, req.user.id), now = new Date().toISOString();
+  const total = rows.reduce((t, r) => t + r.amount, 0);
+  const me = one('SELECT full_name, email FROM users WHERE id = ?', req.user.id);
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) run("UPDATE payments SET status = 'pending', method = 'qr', vs = ?, submitted_at = ? WHERE id = ? AND status = 'due'", vs, now, r.id);
+    for (const a of all('SELECT id FROM users WHERE role_id = 3'))
+      notify(a.id, 'payment', 'Platba čeká na ověření', `${me.full_name || me.email}: ${total} Kč, variabilní symbol ${vs}.`, '#/ucet/payadmin');
+    notify(req.user.id, 'payment', 'Převod čeká na ověření', `Platba ${total} Kč (VS ${vs}) bude potvrzena po ověření administrátorem.`, '#/ucet/payments');
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true, vs, total });
+}));
+
+/* ----- Admin: ověření převodů ----- */
+app.get('/api/admin/payments', auth('admin'), wrap(async (req, res) => {
+  const rows = all(`SELECT p.id, p.user_id, p.title, p.period, p.amount, p.vs, p.submitted_at, u.full_name, u.email
+                      FROM payments p JOIN users u ON u.id = p.user_id WHERE p.status = 'pending' ORDER BY p.submitted_at, p.id`);
+  const by = new Map();
+  for (const r of rows) {
+    const k = `${r.user_id}|${r.vs}`;
+    if (!by.has(k)) by.set(k, { id: r.id, vs: r.vs, student: r.full_name || r.email, email: r.email, submitted_at: r.submitted_at, items: [], total: 0 });
+    const b = by.get(k);
+    b.items.push({ id: r.id, title: r.title, period: r.period, amount: r.amount, invoice: invoiceNo(r) });
+    b.total += r.amount;
+  }
+  res.json({ batches: [...by.values()] });
+}));
+
+const pendingBatch = (id) => {
+  const p = one("SELECT user_id, vs FROM payments WHERE id = ? AND status = 'pending'", Number(id));
+  return p ? all("SELECT id, user_id, amount FROM payments WHERE user_id = ? AND vs IS ? AND status = 'pending'", p.user_id, p.vs) : [];
+};
+
+app.post('/api/admin/payments/:id/approve', auth('admin'), wrap(async (req, res) => {
+  const batch = pendingBatch(req.params.id);
+  if (!batch.length) return fail(res, 404, 'Platba nečeká na ověření.');
+  const now = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    for (const r of batch) run("UPDATE payments SET status = 'paid', paid_at = ?, method = 'qr' WHERE id = ?", now, r.id);
+    notify(batch[0].user_id, 'payment', 'Platba přijata (převod)', `Převod ${batch.reduce((t, r) => t + r.amount, 0)} Kč byl ověřen. Děkujeme!`, '#/ucet/payments');
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true, approved: batch.length });
+}));
+
+app.post('/api/admin/payments/:id/reject', auth('admin'), wrap(async (req, res) => {
+  const batch = pendingBatch(req.params.id);
+  if (!batch.length) return fail(res, 404, 'Platba nečeká na ověření.');
+  db.exec('BEGIN');
+  try {
+    for (const r of batch) run("UPDATE payments SET status = 'due', method = NULL, vs = NULL, submitted_at = NULL WHERE id = ?", r.id);
+    notify(batch[0].user_id, 'payment', 'Převod nebyl potvrzen', 'Platbu se nepodařilo ověřit. Doklady jsou opět ke zaplacení, případně kontaktujte školu.', '#/ucet/payments');
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true });
 }));
 
 /* ---------- Rozvrh ---------- */
@@ -1123,6 +1330,7 @@ app.get('/api/schedule', auth(), needProfile, wrap(async (req, res) => {
   if (ranged && (isNaN(new Date(from)) || isNaN(new Date(to)))) return fail(res, 400, 'Neplatné období.');
   const rows = all(
     `SELECT DISTINCT sc.id, sc.starts_at, sc.ends_at, sc.room, sc.online_url, sc.is_extra,
+            (SELECT a.status FROM attendance a WHERE a.schedule_id = sc.id AND a.user_id = ?1) AS my_status,
             g.id AS group_id, g.title AS group_title, g.format, g.kind, s.title AS subject,
             ci.name AS city_name, t.full_name AS teacher_name
        FROM schedule sc JOIN groups g ON g.id = sc.group_id JOIN subjects s ON s.id = g.subject_id
@@ -1132,6 +1340,43 @@ app.get('/api/schedule', auth(), needProfile, wrap(async (req, res) => {
       ORDER BY sc.starts_at LIMIT ${ranged ? 600 : 100}`,
     ...(ranged ? [id, new Date(from).toISOString(), new Date(to).toISOString()] : [id]));
   res.json(rows);
+}));
+
+/* Žák se předem omluví z budoucí lekce: předvyplní se docházka „omluven“ a lektor dostane upozornění.
+   Učitel může docházku později přepsat. Zrušení omluvy je možné do začátku lekce. */
+const lessonOfStudent = (userId, lessonId) => one(
+  `SELECT sc.id, sc.group_id, sc.starts_at, g.title AS group_title, g.teacher_id, s.title AS subject
+     FROM schedule sc JOIN groups g ON g.id = sc.group_id JOIN subjects s ON s.id = g.subject_id
+     JOIN group_students gs ON gs.group_id = g.id AND gs.user_id = ?
+    WHERE sc.id = ?`, userId, lessonId);
+
+app.post('/api/student/lessons/:id/excuse', auth('student'), needProfile, wrap(async (req, res) => {
+  const l = lessonOfStudent(req.user.id, Number(req.params.id));
+  if (!l) return fail(res, 404, 'Lekce nenalezena.');
+  if (new Date(l.starts_at) <= new Date()) return fail(res, 400, 'Lekce už začala, omluvit se lze jen předem.');
+  const cur = one('SELECT status FROM attendance WHERE schedule_id = ? AND user_id = ?', l.id, req.user.id);
+  if (cur && cur.status !== 'excused') return fail(res, 409, 'K této lekci už je docházka zapsána.');
+  const reason = String(req.body?.reason ?? '').trim().slice(0, 200);
+  run(`INSERT INTO attendance (schedule_id, user_id, status) VALUES (?,?,'excused')
+       ON CONFLICT (schedule_id, user_id) DO UPDATE SET status = 'excused'`, l.id, req.user.id);
+  if (!cur) {
+    const me = one('SELECT full_name FROM users WHERE id = ?', req.user.id);
+    notify(l.teacher_id, 'announcement', 'Omluvenka z lekce',
+      `${me.full_name} se omlouvá z lekce ${l.subject} – ${l.group_title} (${csDate(l.starts_at)})${reason ? `. Důvod: ${reason}` : '.'}`, '#/ucet/groups');
+  }
+  res.json({ ok: true });
+}));
+
+app.delete('/api/student/lessons/:id/excuse', auth('student'), needProfile, wrap(async (req, res) => {
+  const l = lessonOfStudent(req.user.id, Number(req.params.id));
+  if (!l) return fail(res, 404, 'Lekce nenalezena.');
+  if (new Date(l.starts_at) <= new Date()) return fail(res, 400, 'Lekce už začala.');
+  const r = run("DELETE FROM attendance WHERE schedule_id = ? AND user_id = ? AND status = 'excused'", l.id, req.user.id);
+  if (r.changes) {
+    const me = one('SELECT full_name FROM users WHERE id = ?', req.user.id);
+    notify(l.teacher_id, 'announcement', 'Omluvenka zrušena', `${me.full_name} omluvu z lekce ${l.subject} – ${l.group_title} (${csDate(l.starts_at)}) zrušil(a).`, '#/ucet/groups');
+  }
+  res.json({ ok: true });
 }));
 
 app.patch('/api/schedule/:id', auth('teacher', 'admin'), wrap(async (req, res) => {
@@ -1372,21 +1617,23 @@ app.post('/api/messages/broadcast', auth('teacher', 'admin'), wrap(async (req, r
 
 /* ---------- Admin ---------- */
 app.get('/api/admin/users', auth('admin'), wrap(async (req, res) => {
-  const users = all(`SELECT u.id, u.first_name, u.last_name, u.full_name, u.email, u.phone, r.code AS role
+  const users = all(`SELECT u.id, u.first_name, u.last_name, u.full_name, u.email, u.phone, u.experience_years, r.code AS role
                        FROM users u JOIN roles r ON r.id = u.role_id ORDER BY u.created_at DESC`);
   // skupiny uživatele (žák = zapsané, učitel = vedené): obor, typ a město slouží ke kompaktnímu seskupení a vyhledávání
   const links = all(
-    `SELECT gs.user_id AS user_id, g.id AS id, g.title AS title, s.title AS subject, g.kind AS kind, g.format AS format, ci.name AS city
+    `SELECT gs.user_id AS user_id, g.id AS id, g.title AS title, s.title AS subject, g.kind AS kind, g.format AS format, ci.name AS city,
+            (SELECT COUNT(*) FROM group_students x WHERE x.group_id = g.id) AS taken
        FROM group_students gs JOIN groups g ON g.id = gs.group_id JOIN subjects s ON s.id = g.subject_id
        LEFT JOIN cities ci ON ci.id = g.city_id
      UNION ALL
-     SELECT g.teacher_id, g.id, g.title, s.title, g.kind, g.format, ci.name
+     SELECT g.teacher_id, g.id, g.title, s.title, g.kind, g.format, ci.name,
+            (SELECT COUNT(*) FROM group_students x WHERE x.group_id = g.id)
        FROM groups g JOIN subjects s ON s.id = g.subject_id LEFT JOIN cities ci ON ci.id = g.city_id
       WHERE g.teacher_id IS NOT NULL`);
   const by = new Map();
   for (const l of links) {
     if (!by.has(l.user_id)) by.set(l.user_id, []);
-    by.get(l.user_id).push({ id: l.id, title: l.title, subject: l.subject, kind: l.kind, format: l.format, city: l.city });
+    by.get(l.user_id).push({ id: l.id, title: l.title, subject: l.subject, kind: l.kind, format: l.format, city: l.city, taken: l.taken });
   }
   res.json(users.map((u) => ({ ...u, groups: by.get(u.id) || [] })));
 }));
@@ -1447,6 +1694,17 @@ app.get('/api/admin/groups', auth('admin'), wrap(async (req, res) => {
       ORDER BY s.title, g.title`));
 }));
 
+/* Lektor vyučuje prezenčně v jednom městě: nová / přesunutá prezenční skupina musí být v městě, kde už učí.
+   (Starší data s více městy zůstávají platná – povolená jsou města, kde lektor už prezenčně učí.) */
+const teacherCities = (teacherId, exceptGroupId = 0) =>
+  all(`SELECT DISTINCT c.id, c.name FROM groups g JOIN cities c ON c.id = g.city_id
+        WHERE g.teacher_id = ? AND g.format = 'onsite' AND g.id != ? ORDER BY c.name`, teacherId, exceptGroupId);
+const cityConflict = (teacherId, cityId, exceptGroupId = 0) => {
+  const cs = teacherCities(teacherId, exceptGroupId);
+  return cs.length && !cs.some((c) => c.id === Number(cityId)) ? cs : null;
+};
+const cityMsg = (cs) => `Lektor již vyučuje prezenčně ${cs.length === 1 ? `v městě ${cs[0].name}` : `v městech: ${cs.map((c) => c.name).join(', ')}`}.`;
+
 app.post('/api/admin/groups', auth('admin'), wrap(async (req, res) => {
   const g = req.body;
   const subj = one('SELECT category, formats FROM subjects WHERE id = ?', g.subject_id);
@@ -1462,6 +1720,10 @@ app.post('/api/admin/groups', auth('admin'), wrap(async (req, res) => {
     && g.age_min >= 4 && g.age_max <= 17 && g.age_min <= g.age_max && g.capacity >= 1 && g.price >= 0
     && (!g.teacher_id || one('SELECT 1 FROM users WHERE id = ? AND role_id = 2', g.teacher_id));
   if (!ok) return fail(res, 400, 'Zkontrolujte údaje skupiny (věk 4–17, kapacita ≥ 1, učitel musí mít roli Učitel, prezenční skupina vyžaduje město, ročník 1–13 jen u školních předmětů).');
+  if (g.format === 'onsite' && g.teacher_id) {
+    const cs = cityConflict(Number(g.teacher_id), g.city_id);
+    if (cs) return fail(res, 400, cityMsg(cs));
+  }
   run(`INSERT INTO groups (subject_id, teacher_id, title, kind, format, city_id, age_min, age_max, capacity, price, grade_min, grade_max)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     g.subject_id, g.teacher_id ?? null, g.title.trim(), g.kind, g.format, g.format === 'online' ? null : g.city_id,
@@ -1476,6 +1738,13 @@ app.patch('/api/admin/groups/:id', auth('admin'), wrap(async (req, res) => {
     return fail(res, 400, 'Cena nebo kapacita je neplatná (kapacita nesmí být menší než počet žáků).');
   if (teacher_id && !one('SELECT 1 FROM users WHERE id = ? AND role_id = 2', teacher_id))
     return fail(res, 400, 'Vybraný uživatel není učitel.');
+  if (teacher_id) {
+    const cur = one('SELECT format, city_id, teacher_id FROM groups WHERE id = ?', req.params.id);
+    if (cur?.format === 'onsite' && Number(teacher_id) !== cur.teacher_id) {       // kontrola jen při změně lektora
+      const cs = cityConflict(Number(teacher_id), cur.city_id, Number(req.params.id));
+      if (cs) return fail(res, 400, cityMsg(cs));
+    }
+  }
   run('UPDATE groups SET teacher_id = ?, price = ?, capacity = ? WHERE id = ?',
     teacher_id ?? null, price, capacity, req.params.id);
   res.json({ ok: true });

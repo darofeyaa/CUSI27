@@ -279,3 +279,210 @@ a.cab-item { text-decoration: none; }
 /* ===== Uvnitř kabinetu se spodní navigační pruh záhlaví (Hlavní stránka / Obory / Rozvrh / Kontakty) nikdy nezobrazuje ===== */
 body.in-cabinet .top .menu { display: none !important; }
 .course-card[data-slug] { cursor: pointer; }
+
+
+/* ===== v5: animace, karta nejbližší lekce, filtry, pokrok kurzu, responzivní tabulky ===== */
+@keyframes tab-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pop-in { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: none; } }
+#tab-body > * { animation: tab-in .28s ease both; }
+.skeleton-wrap { display: grid; gap: 14px; }
+.skeleton-wrap .skeleton { min-height: 110px; }
+.modal:not([hidden]) { animation: fade-in .18s ease both; }
+.modal:not([hidden]) .modal-box { animation: pop-in .22s cubic-bezier(.2, .8, .2, 1) both; }
+
+body { overflow-x: clip; }
+
+/* Nejbližší lekce */
+.nl-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px 28px; align-items: center; margin-bottom: 20px; padding: 22px 26px; border-radius: var(--r-lg); background: linear-gradient(135deg, var(--burg), var(--burg-d)); color: #fff; box-shadow: var(--shadow-lg); }
+.nl-kicker { font-size: .72rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; opacity: .78; }
+.nl-card h2 { margin: 4px 0 8px; font: 600 clamp(1.25rem, 3vw, 1.7rem)/1.2 var(--serif); }
+.nl-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: .9rem; opacity: .95; }
+.nl-meta span { display: inline-flex; align-items: center; gap: 6px; }
+.nl-side { display: flex; flex-direction: column; align-items: flex-end; gap: 12px; text-align: right; }
+.nl-count small { display: block; font-size: .7rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; opacity: .78; }
+.nl-count strong { font: 700 1.5rem var(--serif); font-variant-numeric: tabular-nums; }
+.nl-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.nl-card .btn-sm.ghost { color: #fff; border-color: rgba(255, 255, 255, .6); }
+.nl-card .btn-sm.ghost:hover { background: rgba(255, 255, 255, .16); }
+.nl-card .join-btn { padding: 8px 16px; font-size: .88rem; background: #fff; color: var(--burg-d); border-color: #fff; }
+.nl-card .join-btn:hover { background: var(--burg-l); }
+.nl-card .joined-plate { background: rgba(255, 255, 255, .2); color: #fff; }
+.nl-card.nl-empty { display: block; background: var(--paper); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow-sm); }
+.nl-card.nl-empty .nl-kicker { color: var(--muted); opacity: 1; }
+@media (max-width: 640px) {
+  .nl-card { grid-template-columns: 1fr; padding: 18px; }
+  .nl-side { align-items: flex-start; text-align: left; }
+  .nl-actions { justify-content: flex-start; }
+}
+
+/* Materiály a docházka: filtry */
+.mat-tools, .att-tools { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 20px; margin-bottom: 12px; }
+.mat-tools input[type=search] { flex: 1 1 240px; max-width: 420px; }
+.mat-list li { flex-wrap: wrap; transition: border-color .15s, box-shadow .15s, transform .15s; }
+.mat-list li:hover { border-color: var(--burg); box-shadow: var(--shadow-sm); transform: translateY(-1px); }
+.mat-list .tag-opt { margin-left: auto; }
+.mat-list .tag-opt + small { margin-left: 0; }
+.att-summary { padding: 18px 20px; margin-bottom: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-sm); }
+.att-summary .att-meter { margin-top: 0; }
+.att-summary .att-meter .bar { height: 10px; }
+.att-summary .att-meter .bar i { transition: width .5s ease; }
+
+/* Karty kurzů */
+.course-card { transition: transform .2s, box-shadow .2s, border-color .2s; }
+.course-card[data-slug]:active { transform: translateY(-1px); }
+.lesson-prog { margin: 12px 0 4px; }
+.lesson-prog .att-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: .82rem; color: var(--muted); }
+.lesson-prog .att-top strong { font: 700 .95rem var(--sans); color: var(--burg); font-variant-numeric: tabular-nums; }
+.lesson-prog .bar { height: 8px; margin-top: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.lesson-prog .bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--burg), var(--gold)); transition: width .6s ease; }
+
+/* Responzivní tabulky: scroll jen uvnitř tabulky, stránka se nerozšiřuje */
+.cab, .cab-main { max-width: 100%; }
+.table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.table-wrap::-webkit-scrollbar { height: 8px; }
+.table-wrap::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px; }
+.table-wrap::-webkit-scrollbar-track { background: transparent; }
+@media (max-width: 767px) {
+  .tbl { min-width: 560px; }
+  .tbl th, .tbl td { padding: 10px 12px; }
+}
+
+
+/* ===== v6: klidná karta nejbližší lekce, kompaktní mobil, checkout ===== */
+.nl-card { row-gap: 0; }
+.nl-when { display: inline-flex; align-items: center; padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, .18); font: 700 .95rem var(--sans); white-space: nowrap; }
+.nl-when.live { background: #fff; color: var(--burg-d); }
+.nl-more-btn { padding: 5px 12px; border: 1px solid rgba(255, 255, 255, .5); border-radius: 999px; background: transparent; color: #fff; font: 600 .8rem var(--sans); cursor: pointer; transition: background-color .15s; }
+.nl-more-btn:hover, .nl-more-btn[aria-expanded="true"] { background: rgba(255, 255, 255, .16); }
+.nl-more { grid-column: 1 / -1; display: grid; grid-template-rows: 0fr; transition: grid-template-rows .28s ease; }
+.nl-more.open { grid-template-rows: 1fr; }
+.nl-more > div { overflow: hidden; min-height: 0; }
+.nl-list { display: grid; gap: 8px; margin: 14px 0 0; padding: 12px 0 0; border-top: 1px solid rgba(255, 255, 255, .22); list-style: none; font-size: .88rem; }
+.nl-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.nl-li-name { flex: 1 1 180px; min-width: 0; }
+.nl-li-place { display: inline-flex; align-items: center; gap: 6px; opacity: .9; }
+.nl-li-join { color: #fff; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+
+.cab-ttl { display: contents; }
+.cab-logo, .cab-me { display: none; }
+
+@media (max-width: 767px) {
+  /* v kabinetu je horní lišta webu schovaná: logo, menu, oznámení a profil jsou v jednom řádku */
+  body.in-cabinet:not(.cab-locked) .top { display: none; }
+  .cab-bar { flex-wrap: nowrap; gap: 10px; margin: 0 -16px 12px; padding: 8px 16px; }
+  .cab-burger, .cab-bell { width: 40px; height: 40px; }
+  .cab-ttl { display: flex; flex: 1; flex-direction: column; min-width: 0; line-height: 1.15; }
+  .cab-logo { display: block; width: fit-content; font: 700 .7rem var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--burg); }
+  .cab-bar h1 { font-size: 1.05rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cab-bell-wrap { margin-left: 0; }
+  .cab-me { display: grid; place-items: center; flex: none; width: 36px; height: 36px; overflow: hidden; border-radius: 50%; background: var(--burg); color: #fff; font: 700 .95rem var(--serif); text-decoration: none; }
+  .cab-me img { width: 100%; height: 100%; object-fit: cover; }
+
+  /* kompaktní karta nejbližší lekce: pod ní je hned vidět kalendář */
+  .nl-card { grid-template-columns: 1fr; padding: 14px 16px; margin-bottom: 12px; }
+  .nl-card h2 { margin: 2px 0 6px; font-size: 1.15rem; }
+  .nl-kicker { font-size: .66rem; }
+  .nl-meta { gap: 3px 12px; font-size: .8rem; }
+  .nl-side { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 8px; margin-top: 10px; text-align: left; }
+  .nl-when { padding: 5px 12px; font-size: .88rem; }
+  .nl-actions { flex: 1 1 100%; justify-content: flex-start; gap: 6px; }
+  .nl-card .join-btn { padding: 7px 12px; font-size: .82rem; }
+}
+
+/* Checkout */
+.co-sum { margin-bottom: 14px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-md); }
+.co-lines { display: grid; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; font-size: .9rem; }
+.co-lines li { display: flex; justify-content: space-between; gap: 12px; }
+.co-lines small { display: block; color: var(--muted); font-size: .76rem; text-transform: capitalize; }
+.co-total { display: flex; justify-content: space-between; align-items: baseline; padding-top: 10px; border-top: 1px solid var(--line); }
+.co-total strong { font: 700 1.4rem var(--serif); color: var(--burg); }
+.co-methods { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 14px; }
+.co-m { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1.5px solid var(--line); border-radius: var(--r-md); background: var(--paper); color: var(--text); text-align: left; font: 600 .88rem var(--sans); cursor: pointer; transition: border-color .15s, background-color .15s, transform .15s; }
+.co-m small { color: var(--muted); font-weight: 500; font-size: .72rem; }
+.co-m:hover { border-color: var(--burg); transform: translateY(-1px); }
+.co-m.on { border-color: var(--burg); background: var(--burg-l); box-shadow: 0 0 0 2px var(--burg-l); }
+.co-panel { animation: tab-in .22s ease both; }
+.co-note { margin: 0 0 12px; color: var(--muted); font-size: .86rem; }
+.co-pay { display: flex; align-items: center; justify-content: center; gap: 14px; width: 100%; min-height: 52px; padding: 10px 18px; border: 1px solid #3c4043; border-radius: 10px; background: #000; color: #fff; font: 600 1.05rem var(--sans); cursor: pointer; transition: transform .15s, box-shadow .15s; }
+.co-pay:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
+.co-pay em { font-style: normal; font-size: .9rem; opacity: .75; }
+.co-pay .co-gp { font-weight: 700; letter-spacing: .01em; }
+.co-card { display: grid; gap: 12px; }
+.co-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.co-submit { width: 100%; }
+.co-qr-wrap { display: grid; grid-template-columns: auto 1fr; gap: 16px; align-items: start; margin-bottom: 12px; }
+.co-qr-box { width: 168px; padding: 6px; border-radius: var(--r-md); background: #fff; border: 1px solid var(--line); }
+.co-qr { display: block; width: 100%; height: auto; }
+.co-bank { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: .86rem; }
+.co-bank dt { color: var(--muted); }
+.co-bank dd { margin: 0; font-weight: 700; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.co-proc, .co-done { display: grid; justify-items: center; gap: 8px; padding: 28px 8px 12px; text-align: center; }
+.co-proc p, .co-done p { margin: 0; }
+.co-done h3 { margin: 6px 0 0; font: 600 1.25rem var(--serif); }
+.co-spin { width: 44px; height: 44px; border: 4px solid var(--burg-l); border-top-color: var(--burg); border-radius: 50%; animation: co-rot .8s linear infinite; }
+@keyframes co-rot { to { transform: rotate(360deg); } }
+.co-check { width: 64px; height: 64px; fill: none; stroke: var(--ok); stroke-width: 3; }
+.co-check circle { stroke-dasharray: 151; stroke-dashoffset: 151; animation: co-draw .6s ease forwards; }
+.co-check path { stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 40; stroke-dashoffset: 40; animation: co-draw .4s .45s ease forwards; }
+@keyframes co-draw { to { stroke-dashoffset: 0; } }
+.co-busy .dlg-actions, .co-busy .modal-x { visibility: hidden; }
+@media (max-width: 520px) {
+  .co-qr-wrap { grid-template-columns: 1fr; justify-items: center; }
+  .co-bank { width: 100%; }
+}
+
+
+/* ===== v7: TEST ROLE v pravé části záhlaví ===== */
+/* Desktop: ve spodní liště webu v jedné linii s „Domů“, profilem a odhlášením */
+.top .auth-wrap { flex-wrap: nowrap; align-items: center; gap: 10px; }
+.top .dev-role { flex: none; }
+.top .dev-role select { min-height: 34px; }
+.top .auth { flex-wrap: nowrap; white-space: nowrap; }
+
+/* Kopie v liště kabinetu: viditelná jen na mobilu, kde je horní lišta webu v kabinetu schovaná */
+.dev-role-cab { display: none; }
+.dev-role-cab label { display: flex; flex-direction: column; gap: 1px; color: var(--muted); font-size: .56rem; font-weight: 700; letter-spacing: .08em; line-height: 1.1; }
+.dev-role-cab select { max-width: 96px; padding: 3px 6px; border: 1px dashed var(--burg); border-radius: var(--r-sm); background: var(--paper); color: var(--text); font: 600 12px/1.3 var(--sans); }
+.dev-role-cab select option { color: var(--text); background: var(--paper); }
+@media (max-width: 767px) {
+  body.in-cabinet:not(.cab-locked) .dev-role-cab:not([hidden]) { display: block; flex: none; }
+  .cab-bar { gap: 8px; }
+}
+
+
+/* ===== v8: tmavě bordó záhlaví (desktop i mobil), nadpis sekce na světlém pozadí ===== */
+/* Desktop: kompaktní bordó lišta webu (bez podnadpisu), tlačítko oznámení vpravo nad obsahem */
+body.in-cabinet .top-row { padding: 10px 0; }
+body.in-cabinet .brand { font-size: 1.7rem; }
+body.in-cabinet .brand small { display: none; }
+.cab-main { position: relative; }
+.cab-main > h1.cab-h1 { margin: 0 0 20px; padding-right: 64px; font-family: var(--serif); font-weight: 600; font-size: clamp(1.5rem, 3vw, 2rem); }
+.cab-bar { position: absolute; top: 32px; right: 32px; z-index: 15; display: flex; align-items: center; gap: 10px; margin: 0; padding: 0; border: 0; background: none; }
+
+/* TEST ROLE v liště kabinetu (jen mobil) – na bordó pozadí */
+.dev-role-cab label { color: rgba(255, 255, 255, .8); }
+.dev-role-cab select { border: 1px dashed rgba(255, 255, 255, .6); background: rgba(255, 255, 255, .12); color: #fff; }
+.dev-role-cab select option { color: #2a1c1f; background: #fff; }
+
+@media (max-width: 767px) {
+  /* jedna bordó řádka 56 px: vlevo burger + logo, vpravo TEST ROLE, oznámení, avatar */
+  body.in-cabinet .top { display: none; }
+  .cab-main { padding: 0 16px 60px; }
+  .cab-bar { position: sticky; top: 0; right: auto; z-index: 20; height: 56px; margin: 0 -16px; padding: 0 12px; gap: 8px;
+    background: linear-gradient(135deg, var(--burg), var(--burg-d)); box-shadow: var(--shadow-md); color: #fff; }
+  .cab-burger { display: grid; flex: none; width: 40px; height: 40px; border: 1px solid rgba(255, 255, 255, .4); background: transparent; color: #fff; }
+  .cab-burger:hover, .cab-bell:hover { background: rgba(255, 255, 255, .14); }
+  .cab-logo { display: block; margin-right: auto; font: 700 1.3rem/1 var(--serif); letter-spacing: .01em; text-transform: none; color: #fff; text-decoration: none; white-space: nowrap; }
+  .cab-bell-wrap { margin-left: 0; }
+  .cab-bell { width: 38px; height: 38px; border: 1px solid rgba(255, 255, 255, .4); background: transparent; color: #fff; }
+  .bell-dot { border-color: var(--burg); }
+  .cab-me { display: grid; background: #fff; color: var(--burg-d); }
+  .cab.locked .cab-burger { display: grid; }
+  body.in-cabinet .dev-role-cab:not([hidden]) { display: block; flex: none; }
+  .cab-main > h1.cab-h1 { margin: 16px 0 12px; padding-right: 0; font-size: 1.35rem; }
+  .notif-panel { position: fixed; left: 8px; right: 8px; top: 62px; width: auto; max-height: 70vh; }
+}
+
+/* Platba: poznámky */
+.co-note.warn { padding: 8px 10px; border-radius: var(--r-sm); background: var(--warn-bg); color: var(--warn); font-weight: 600; }
