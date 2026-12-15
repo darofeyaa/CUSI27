@@ -1,10 +1,10 @@
-{
+﻿{
   "name": "software",
   "version": "1.0.0",
   "description": "",
   "main": "script.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test tests/api.test.js",
     "start": "node script.js"
   },
   "keywords": [],
@@ -21,3 +21,4 @@
     "nodemailer": "^7.0.13"
   }
 }
+
